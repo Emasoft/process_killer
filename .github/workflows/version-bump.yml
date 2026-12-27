@@ -9,29 +9,30 @@ on:
       - 'pyproject.toml'
       - '.github/workflows/version-bump.yml'
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
   bump-version:
     if: "!contains(github.event.head_commit.message, 'bump:')"
     runs-on: ubuntu-latest
+    permissions:
+      contents: write  # pushes the version commit and tag, creates the release
     name: Bump version and create changelog
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          token: ${{ secrets.GITHUB_TOKEN }}
+          persist-credentials: false
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: '0.5.11'
 
@@ -72,21 +73,27 @@ jobs:
 
       - name: Bump version
         id: bump
+        env:
+          BUMP: ${{ steps.bump_type.outputs.bump }}
         run: |
-          cz bump --increment ${{ steps.bump_type.outputs.bump }} --yes
+          cz bump --increment "$BUMP" --yes
           echo "version=$(cz version -p)" >> $GITHUB_OUTPUT
 
       - name: Push changes
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          # The checkout stores no token, so git asks gh for it, in this step only.
+          gh auth setup-git
           git push
           git push --tags
 
       - name: Create GitHub Release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.bump.outputs.version }}
         run: |
           # Get the changelog for this version
-          VERSION="${{ steps.bump.outputs.version }}"
           CHANGELOG=$(sed -n "/## v${VERSION}/,/## v[0-9]/p" CHANGELOG.md | sed '$d' || echo "See CHANGELOG.md for details")
 
           gh release create "v${VERSION}" \
