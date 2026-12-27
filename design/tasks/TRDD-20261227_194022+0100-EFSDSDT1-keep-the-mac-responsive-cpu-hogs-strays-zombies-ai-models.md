@@ -4,7 +4,7 @@ title: Keep the Mac responsive - CPU hogs, strays, zombies, AI models
 column: dev
 status: tasked
 created: 2026-12-27T19:40:22+0100
-updated: 2026-12-27T23:17:33+0100
+updated: 2026-12-27T23:23:04+0100
 current-owner: main-agent@process-killer
 created-by: main-agent@process-killer
 task-type: feature
@@ -59,8 +59,9 @@ The README describes the behaviour. Decisions behind it:
 - Plan for that, written before the build. Goal: a Mac on which programs wait for a core counts as busy. Variants: A, usage divided by the recommended cores: rejected, the mask changes faster than the guard looks. B, load average: rejected, it counts background programs and lags by a minute. C, threads that have or want a core, without those in background priority: chosen, 0.06 percent of a core. D, judge hogs by that number too: prototype over 165 s flagged 55 groups, Finder, Safari and iTerm2 among them, against 0 by usage; rejected, it cannot tell a hog from its victims.
 - Second part of the plan: a program that is a hog again after its try at full speed is killed when it may be killed, because the order was to kill hogs, and without that a starving hog would never be. Variant rejected: kill at the end of the slow time without a try, because a light program starves too and would be killed.
 - Limits for both, set before the first result: a planted hog group is slowed within 4 minutes and killed within 12 while the Mac is saturated; a planted program that turns light after it was slowed is alive at the end and at full speed; the Mac counts as busy in at least 9 of 10 looks while more normal threads want a core than there are cores; a background backlog alone does not make it busy; own cost with helpers below 2 percent of a core.
-- 2026-12-27, 23:00: the real run of ae3b609 uses --cpu 10, not the default 90, because 8 planted endless loops got only 11 to 75 percent of a core before. It was lowered after that result, so a pass shows that slowing, trying and killing work under a real overload, not that the default limit finds such a hog. It does not.
+- 2026-12-27, 23:00: the real run of ae3b609 uses --cpu 10, not the default 90, because 8 planted endless loops got only 11 to 75 percent of a core before. It was lowered after that result, so a pass shows that slowing, trying and killing work under a real overload, not that the default limit finds such a hog. Whether it does depends on the load: the same group reached 98 percent of a core in a later sample.
 - 2026-12-27, 23:08: that run did not kill the hog, because the guard was shown only the 16 planted programs and so took the Mac for calm. In the repeat it sees every process and is barred from touching any but the planted ones. Checked on its own with the full list: 58 to 101 normal threads wanted a core, and the guard called the Mac busy.
+- 2026-12-27, 23:09 to 23:23, real run of ae3b609 with --cpu 10 at a load of 121 to 170, the guard seeing the whole Mac: hog group slowed after 3 min 5 s, to 0 percent of a core, tried after 3 min 10 s more, killed 2 min 12 s later, 8 min 27 s after the start (limits 4 and 12 minutes). The program that had turned light got its speed back and lived. own cost with real slowing: 1.96% of a core, helpers not measured (psutil reports 0 for them on macOS), 1088 processes. Touched something else: [].
 
 ## Not verified
 Run as root, app in front and launchd jobs as root, a real AI model under load, relief of a really overloaded Mac.
