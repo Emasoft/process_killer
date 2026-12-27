@@ -125,8 +125,6 @@ DAEMON_PLIST_PATH = "/Library/LaunchDaemons/com.memoryleakkiller.monitor.plist"
 # therefore ask for the same fields, or one of them takes away what another one still needs.
 # Reading "ppid" makes psutil check whether a PID was reused, and leave out the old process then. To
 # ask is_running() again for each process cost a quarter of a cycle.
-# Reading "ppid" makes psutil check whether a PID was reused, and leave out the old process then. To
-# ask is_running() again for each process costs a fifth of a cycle.
 LISTED = ["pid", "ppid", "name", "status", "memory_info", "create_time", "cpu_times"]
 
 # ──────────────────────  Critical processes never to kill  ──────────────────
