@@ -825,6 +825,14 @@ def is_slowed(pid: int) -> bool:
     return bool(record[0] & 0x10000)  # PROC_FLAG_EXT_DARWINBG
 
 
+def running_threads(pid: int) -> int:
+    """Threads that have a core or wait for one. This shows a hog that is too slow to use much CPU."""
+    record = (ctypes.c_uint32 * 24)()  # struct proc_taskinfo: six 64 bit counters, then twelve of 32 bits
+    if sys.platform != "darwin" or libproc().proc_pidinfo(pid, 4, ctypes.c_uint64(0), record, 96) != 96:
+        return 0
+    return int(record[22])
+
+
 def ignores_hangup(pid: int) -> bool:
     """True for a process started with nohup. Node resets this, so it is never recognised there."""
     if sys.platform != "darwin":
@@ -850,7 +858,8 @@ def front_app_pid() -> int | None:
 
 def is_exempt(proc: psutil.Process, args: argparse.Namespace) -> bool:
     """Whitelisted, or named with --exempt: by its program, or by the script or module that it runs."""
-    if proc.name() in WHITELIST or proc.name() in args.exempt:
+    name = getattr(proc, "info", {}).get("name") or proc.name()  # asking again for each process costs a fifth of a cycle
+    if name in WHITELIST or name in args.exempt:
         return True
     if not args.exempt:
         return False
@@ -863,6 +872,19 @@ def is_exempt(proc: psutil.Process, args: argparse.Namespace) -> bool:
 def is_claude(proc: psutil.Process) -> bool:
     argv = proc.cmdline()
     return os.path.basename(argv[0] if argv else proc.name()).split(" ")[0] in {"claude", "claude.exe"} or any("@anthropic-ai/claude-code/cli" in part for part in argv[:2])
+
+
+def is_session(group: CpuGroup) -> bool:
+    for proc in group.rates:
+        with contextlib.suppress(psutil.Error):
+            if is_claude(proc):
+                return True
+    return False
+
+
+def is_node_family(program: str) -> bool:
+    """Node, a runtime like it, or a tool that a Node project has installed."""
+    return bool(NODE_NAME.match(os.path.basename(program.split(" ")[0]))) or "/node_modules/" in program
 
 
 def is_keeper(proc: psutil.Process) -> bool:
@@ -914,6 +936,7 @@ class CpuGroup:
     """One process group. A build is many short processes, so the group is what gets judged."""
 
     usage: float = 0.0  # smoothed, percent of one core
+    wanted: float = 0.0  # the same for what it would use if it could, while it is slowed down
     hot_since: float | None = None
     slowed_at: float | None = None
     is_lone: bool = False  # slowed although the Mac was not busy
@@ -985,6 +1008,8 @@ class CpuGuard:
                 group_state.rates = members
                 # Capped, because the whole time of a child that could not be read arrives at once.
                 group_state.usage += weight * (min(sum(members.values()), self.cores * 100) - group_state.usage)
+                if group_state.slowed_at is not None:
+                    group_state.wanted += weight * (sum(running_threads(proc.pid) for proc in members) * 100 - group_state.wanted)
                 if group_state.usage >= self.args.cpu:
                     group_state.hot_since = group_state.hot_since if group_state.hot_since is not None else now
                 elif group_state.usage < self.args.cpu * 0.7:
@@ -1003,19 +1028,22 @@ class CpuGuard:
         self.measure(procs, now)
         self.follow_children(procs)
         # Children that live on after their group has ended, or was killed.
-        left = [key for key, owner in self.touched.items() if owner not in self.groups or self.groups[owner].slowed_at is None]
+        left = {owner for owner in self.touched.values() if owner not in self.groups or self.groups[owner].slowed_at is None}
         if left:
-            self.full_speed(left)
-            self.drop(left)
-            self.save_state()
+            self.release(left)
         is_busy = self.busy_since is not None and now - self.busy_since >= BUSY_SEC
+        front = front_app_pid() if any(group.slowed_at is not None for group in self.groups.values()) else None
         for pgid, group in self.groups.items():
             if group.slowed_at is None:
                 continue
             calm_for = now - self.calm_since if self.calm_since is not None else 0.0
-            # A slowed program gets little CPU on a busy Mac, however much it wants. So low usage says
-            # that it has calmed down only when the Mac is not busy, or when it hardly runs at all.
-            if group.hot_since is None and (self.busy_since is None or group.usage < self.args.cpu * 0.1):
+            if any(proc.pid == front for proc in group.rates):
+                self.restore(pgid, group, "it is the app in front now")
+                group.hot_since = now
+            # On a busy Mac a slowed program hardly gets a core, however much it wants one. So low usage
+            # alone does not say that it has calmed down. A Claude session is the exception: it would
+            # stand still, and somebody is waiting for its answer.
+            elif group.hot_since is None and (group.wanted < self.args.cpu * 0.7 or is_session(group)):
                 self.restore(pgid, group, "it has calmed down")
             elif not group.is_lone and calm_for >= CALM_SEC * group.backoff:
                 self.restore(pgid, group, "the Mac is calm")
@@ -1082,7 +1110,7 @@ class CpuGuard:
         if not slowed:  # protected, an AI model, or not ours to change: look again after another full wait
             group.hot_since = now
             return
-        group.slowed_at, group.is_lone = now, is_lone
+        group.slowed_at, group.is_lone, group.wanted = now, is_lone, group.usage
         self.wait_until = now + SMOOTH_SEC  # see what it changes before the next one
         log(f"{'[DRY RUN] Would slow' if self.args.dry_run else 'Slowed'} down {self.describe(pgid, group)}")
         self.save_state()
@@ -1091,12 +1119,8 @@ class CpuGuard:
         group.slowed_at = None
         if self.args.dry_run:
             return
-        self.follow_children(list(psutil.process_iter(LISTED)))
-        mine = [key for key, owner in self.touched.items() if owner == pgid]
-        self.full_speed(mine)
-        self.drop(mine)
+        self.release({pgid})
         log(f"Back to full speed: group {pgid}, {why}")
-        self.save_state()
 
     def kill(self, pgid: int, group: CpuGroup, protected: set[int], now: float) -> None:
         doomed = []
@@ -1149,10 +1173,26 @@ class CpuGuard:
         if found or gone:
             self.save_state()
 
-    def drop(self, keys: Iterable[ProcKey]) -> None:
-        for key in keys:
-            if key not in self.ending:  # follow_children() forgets those
+    def release(self, owners: set[int] | None) -> None:
+        """Give these groups, or everything, their full speed back, and forget them.
+
+        Speed comes first and the search for children second. The other way round, a child that is
+        started between the two would inherit the slow mode and never be found.
+        """
+        for _ in range(10):  # until a search finds nothing new: normally the first, or the second
+            known = set(self.touched)
+            self.full_speed([key for key, owner in self.touched.items() if owners is None or owner in owners])
+            self.follow_children(list(psutil.process_iter(LISTED)))
+            if self.touched.keys() <= known and (self.is_unsure or not self.ending):
+                break
+        else:
+            return  # the last ones found are still slow: cycle() or the next start comes back to them
+        if self.is_unsure:
+            return  # keep everything until launchd has answered: cycle() comes back to it
+        for key, owner in list(self.touched.items()):
+            if owners is None or owner in owners:
                 del self.touched[key]
+        self.save_state()
 
     @staticmethod
     def full_speed(keys: Iterable[ProcKey]) -> None:
@@ -1209,9 +1249,7 @@ class CpuGuard:
     def close(self) -> None:
         if not self.touched:
             return
-        for _ in range(2):  # twice, for what ends while the processes are being listed
-            self.follow_children(list(psutil.process_iter(LISTED)))
-        self.full_speed(self.touched)
+        self.release(None)
         if self.is_unsure:
             log("launchd did not answer: a process may still be slow. The next start looks for it")
             return  # with the state file in place
@@ -1301,7 +1339,7 @@ class StrayGuard:
             return None
         if is_running is False:
             return "claude-leftover", CLAUDE_STRAY_SEC
-        is_node = NODE_NAME.match(os.path.basename(program.split(" ")[0])) or "/node_modules/" in program
+        is_node = is_node_family(program)
         return ("node-stray", NODE_STRAY_SEC) if is_node else None
 
     def is_in_use(self, tree: list[psutil.Process], protected: set[int]) -> bool:

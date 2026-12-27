@@ -253,7 +253,7 @@ What keeps the CPU full for a long time makes the Mac unresponsive, even when no
 | The Mac then stays that busy for another `--cpu-kill-time` seconds | It is killed |
 | The Mac is not that busy | It is slowed down after five times `--cpu-time`, and killed only in hunting mode |
 
-Full speed comes back when the group calms down, when the Mac has been calm for a minute, and when the tool stops.
+Full speed comes back when the group no longer wants the CPU, when it is the app in front, when the Mac has been calm for a minute, and when the tool stops. While the Mac is overloaded, a slowed program can come almost to a halt. A Claude Code session is therefore released as soon as it uses little CPU.
 
 - Never touched by this part: the app in front, whitelisted and `--exempt` names, AI models, and the tool with its parents.
 - Slowed down, but not killed: programs of macOS, Claude Code sessions, tmux, PM2, and jobs started with `nohup`.

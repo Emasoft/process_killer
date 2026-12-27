@@ -276,6 +276,7 @@ def test_real_leak_is_found_and_killed(spawn: Any, notes: list[str], monkeypatch
     child = spawn("import time\nprint('ready', flush=True)\nd = []\nwhile True:\n    d.append(b'x' * 10 * 1024 * 1024)\n    time.sleep(0.25)")
     only(monkeypatch, child.pid)
     monkeypatch.setattr(pk, "pressure_relief", lambda *a: None)
+    monkeypatch.setattr(pk, "is_critical_threat", lambda *a: False)  # on a Mac with little RAM it would be one
     end, sleep = time.time() + 30, time.sleep
 
     def tick(_seconds: float) -> None:
