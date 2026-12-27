@@ -217,6 +217,32 @@ def test_mac_that_is_not_busy_only_slows_after_ten_minutes(simulate: Any) -> Non
     assert simulate().run(3600, busy=False) == [("slow", 600.0)]
 
 
+def test_job_slowed_long_ago_gets_the_full_time_when_the_mac_becomes_busy(simulate: Any) -> None:
+    simulation = simulate()
+    assert simulation.run(1500, busy=False) == [("slow", 600.0)]
+    assert simulation.run(1680, busy=True)[1:] == [("kill", 1680.0)]
+
+
+@pytest.mark.parametrize("why", ["nohup", "claude", "tmux", "system"])
+def test_hog_that_is_slowed_but_never_killed(why: str, spawn: Any, orphan: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    pid = orphan(SPIN, prefix=("nohup",)).pid if why == "nohup" else spawn(SPIN).pid
+    if why == "claude":
+        monkeypatch.setattr(pk, "is_claude", lambda proc: True)
+    if why == "tmux":
+        monkeypatch.setattr(pk, "KEEPERS", {psutil.Process(pid).name()})
+    if why == "system":
+        monkeypatch.setattr(pk, "SYSTEM_PATHS", pk.re.compile("^/"))
+    _, calls = run_cpu_guard(options(), monkeypatch, pid, seconds=4)
+    assert (pid, pk.PRIO_DARWIN_BG) in calls and psutil.pid_exists(pid) and "Killed" not in log_text()
+
+
+def test_dry_run_leaves_the_state_of_a_crash_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    state = pk.LOG_FILE.with_suffix(".slowed.json")
+    state.write_text("[]")
+    pk.CpuGuard(options("--dry-run"))
+    assert state.exists()
+
+
 def test_hunting_mode_kills_a_hog_even_when_the_mac_is_not_busy(simulate: Any) -> None:
     assert simulate("--hunting-mode").run(800, busy=False)[:2] == [("slow", 600.0), ("kill", 780.0)]
 

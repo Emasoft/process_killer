@@ -816,6 +816,12 @@ def is_claude(proc: psutil.Process) -> bool:
     return os.path.basename(argv[0] if argv else proc.name()).split(" ")[0] in {"claude", "claude.exe"} or any("@anthropic-ai/claude-code/cli" in part for part in argv[:2])
 
 
+def is_keeper(proc: psutil.Process) -> bool:
+    """tmux, PM2 and the like: other programs live in them."""
+    argv = proc.cmdline()
+    return proc.name() in KEEPERS or (argv[0] if argv else "").split(" ")[0] in KEEPERS
+
+
 def end_processes(procs: list[psutil.Process], reason: str, args: argparse.Namespace) -> int:
     """End these processes, in this order: SIGTERM, then SIGKILL for what is left. Returns how many ended."""
     named: list[tuple[psutil.Process, str]] = []
@@ -947,7 +953,10 @@ class CpuGuard:
             hot_for = now - group.hot_since
             patience = self.args.cpu_time * (0.5 if group.usage >= self.cores * 50 else 1)
             if group.slowed_at is not None:
-                if now - group.slowed_at >= self.args.cpu_kill_time and (is_busy or self.args.hunting_mode):
+                # The time counts only while the Mac is busy: a job that was slowed down long ago must
+                # not die at once because another program fills the CPU now.
+                waiting_since = group.slowed_at if self.args.hunting_mode or self.busy_since is None else max(group.slowed_at, self.busy_since)
+                if now - waiting_since >= self.args.cpu_kill_time and (is_busy or self.args.hunting_mode):
                     self.kill(pgid, group, protected, now)
                     return
             elif hot_for >= patience and (is_busy or hot_for >= self.args.cpu_time * LONE_FACTOR):
@@ -1005,7 +1014,9 @@ class CpuGuard:
         doomed = []
         for proc in self.targets(group, protected):
             with contextlib.suppress(psutil.Error, OSError):
-                if not SYSTEM_PATHS.match(proc.exe()):
+                # These are slowed down at most: macOS itself, Claude sessions, what other programs live
+                # in, and jobs that were started with nohup to run for long.
+                if not (SYSTEM_PATHS.match(proc.exe()) or is_claude(proc) or is_keeper(proc) or ignores_hangup(proc.pid)):
                     doomed.append(proc)
         group.slowed_at = now  # when nothing can be killed, wait as long again
         self.wait_until = now + BUSY_SEC
@@ -1034,6 +1045,8 @@ class CpuGuard:
                 self.state_file.unlink(missing_ok=True)
 
     def restore_after_crash(self) -> None:
+        if self.args.dry_run:
+            return
         try:
             saved = json.loads(self.state_file.read_text(encoding="utf-8"))
             groups = {int(pgid) for pid, started, pgid in saved if psutil.pid_exists(pid) and psutil.Process(pid).create_time() == started and os.getpgid(pid) == pgid}
@@ -1119,7 +1132,7 @@ class StrayGuard:
         path = proc.exe()
         if proc.terminal() or (APP_PATHS.match(path) and not TOOLCHAIN_PATHS.match(path)):
             return None
-        if proc.name() in KEEPERS or program.split(" ")[0] in KEEPERS or is_claude(proc) or ignores_hangup(proc.pid):
+        if is_keeper(proc) or is_claude(proc) or ignores_hangup(proc.pid):
             return None
         is_running = session_is_running(proc.environ(), proc)
         if is_running:

@@ -4,7 +4,7 @@ title: Keep the Mac responsive - CPU hogs, strays, zombies, AI models
 column: dev
 status: tasked
 created: 2026-12-27T19:40:22+0100
-updated: 2026-12-27T19:40:22+0100
+updated: 2026-12-27T19:45:56+0100
 current-owner: main-agent@process-killer
 created-by: main-agent@process-killer
 task-type: feature
@@ -49,6 +49,7 @@ The README describes the behaviour. Decisions behind it:
 - Planted hog, group hog, Node stray, Claude leftover and zombie parent are found. Planted servers, nohup job, AI stand-ins, exempt, protected and front processes are spared. Result: met, tests/test_guards.py; 17 of 17 removed protections turn a test red.
 - Dry run on a real Mac without a wrong target.
 - Own cost below 2 percent of one core. Result: 0.8 percent.
+- 2026-12-27, after the review: the kill time counts only while the Mac is busy, because a job slowed down earlier would have died about 30 s after another program filled the CPU. Claude sessions, tmux, PM2 and nohup jobs are slowed down at most. 23 of 23 removed protections turn a test red.
 
 ## Not verified
 Run as root, app in front and launchd jobs as root, a real AI model under load, relief of a really overloaded Mac.

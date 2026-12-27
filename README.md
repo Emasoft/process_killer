@@ -250,10 +250,14 @@ What keeps the CPU full for a long time makes the Mac unresponsive, even when no
 | Situation | What happens |
 |---|---|
 | The whole Mac is at `--cpu-high` or more, and a group has used at least `--cpu` percent of a core for `--cpu-time` seconds (half of that if it uses half of all cores) | It is slowed down: macOS runs it in background mode, on the efficiency cores |
-| The Mac is still that busy `--cpu-kill-time` seconds later | It is killed |
+| The Mac then stays that busy for another `--cpu-kill-time` seconds | It is killed |
 | The Mac is not that busy | It is slowed down after five times `--cpu-time`, and killed only in hunting mode |
 
-Full speed comes back when the group calms down, when the Mac has been calm for a minute, and when the tool stops. The app in front and the whitelisted processes are never touched. Programs of macOS itself can be slowed down, but are not killed.
+Full speed comes back when the group calms down, when the Mac has been calm for a minute, and when the tool stops.
+
+- Never touched by this part: the app in front, whitelisted and `--exempt` names, AI models, and the tool with its parents.
+- Slowed down, but not killed: programs of macOS, Claude Code sessions, tmux, PM2, and jobs started with `nohup`.
+- Everything else can be killed, servers included. Protect a server with `--exempt`.
 
 ### Stray Processes and Zombies
 
@@ -261,7 +265,7 @@ Full speed comes back when the group calms down, when the Mac has been calm for 
 - **Claude leftovers**: processes started by a Claude Code session that has ended, after 2 minutes.
 - **Zombies**: a zombie holds no memory and cannot be killed. A parent that has kept `--zombies` or more of them for 10 minutes is asked to collect them, and killed a minute later if it does not.
 
-Always kept: jobs of launchd, servers that listen on a port or a socket, processes in a terminal or started with `nohup`, tmux, PM2, AI models, and anything around a running Claude session. Node hides that it was started with `nohup`, so use `--exempt` for a Node job that has to outlive its terminal.
+Never taken for strays: jobs of launchd, servers that listen on a port or a socket, processes in a terminal or started with `nohup`, tmux, PM2, AI models, and anything around a running Claude session. Node hides that it was started with `nohup`, so use `--exempt` for a Node job that has to outlive its terminal.
 
 The rules follow [node-close](https://github.com/AnnihilationWizard/node-close) and [rest-in-pid](https://github.com/jwchang0206/rest-in-pid), both MIT.
 
