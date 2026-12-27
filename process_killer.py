@@ -73,11 +73,12 @@ import pwd
 import re
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import time
 from collections import Counter, defaultdict, deque
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -708,6 +709,7 @@ def pressure_relief(args: argparse.Namespace, slope_limit_bps: float) -> None:  
 # rest-in-pid (c) jwchang0206, both MIT, widened from one session to the whole system.
 SMOOTH_SEC = 15  # time constant of the smoothed CPU usage
 BUSY_SEC = 30  # the Mac counts as busy after this long above --cpu-high
+BACKGROUND_PRIORITY = 4  # what macOS gives a program in background mode
 CALM_SEC = 60  # full speed comes back after this long below it
 LONE_FACTOR = 5  # a hog on a Mac that is not busy may run this many times longer
 STRAY_CHECK_SEC = 30
@@ -753,34 +755,37 @@ def program_names(proc: psutil.Process) -> tuple[list[str], str]:
     return [os.path.basename(path) for path in paths], "\n".join(paths)
 
 
+def files_in_use(proc: psutil.Process) -> Iterator[str]:
+    """The files that a process has open or mapped into its memory. A model is usually mapped.
+
+    Asked directly, because on a Mac that is full or overloaded lsof may not start, or take too long.
+    """
+    yield from (file.path for file in proc.open_files())
+    region, address = ctypes.create_string_buffer(1272), 0  # struct proc_regionwithpathinfo: address and size at 80, path at 248
+    while libproc().proc_pidinfo(proc.pid, 8, ctypes.c_uint64(address), region, 1272) == 1272:
+        yield region.raw[248:].split(b"\0")[0].decode(errors="replace")
+        start, size = struct.unpack_from("=QQ", region, 80)
+        address = start + max(size, 1)
+    if not address:
+        raise psutil.AccessDenied(proc.pid)
+
+
 def ai_model_pids(procs: Iterable[psutil.Process]) -> set[int]:
     """Which of these run an AI model: by name, or by a loaded AI library or model file, whatever the name."""
     found: set[int] = set()
-    unknown: dict[int, ProcKey] = {}
     for proc in procs:
-        with contextlib.suppress(psutil.Error, OSError):
+        try:
             key = key_of(proc)
             if key not in AiModels:
                 names, paths = program_names(proc)
-                if not any(AI_NAME.search(name) for name in names) and not AI_PATH.search(paths):
-                    unknown[proc.pid] = key
+                if not any(AI_NAME.search(name) for name in names) and not AI_PATH.search(paths) and not any(AI_FILE.search(path) for path in files_in_use(proc)):
                     continue
                 AiModels.add(key)
-            found.add(proc.pid)
-    if unknown:
-        try:
-            output = subprocess.run(["/usr/sbin/lsof", "-nP", "-w", "-F", "pn", "-p", ",".join(map(str, unknown))], capture_output=True, text=True, check=False, timeout=15).stdout
-        except (OSError, subprocess.TimeoutExpired):
-            return found | set(unknown)  # cannot tell, so spare them this time
-        pid, inspected = 0, set()
-        for line in output.splitlines():
-            if line.startswith("p"):
-                pid = int(line[1:])
-                inspected.add(pid)
-            elif pid in unknown and AI_FILE.search(line[1:]):
-                AiModels.add(unknown[pid])
-                found.add(pid)
-        found |= unknown.keys() - inspected  # lsof said nothing about these, so spare them this time
+        except psutil.NoSuchProcess:
+            continue
+        except (psutil.Error, OSError):
+            pass  # cannot tell, so spare it this time
+        found.add(proc.pid)
     return found
 
 
@@ -825,12 +830,15 @@ def is_slowed(pid: int) -> bool:
     return bool(record[0] & 0x10000)  # PROC_FLAG_EXT_DARWINBG
 
 
-def running_threads(pid: int) -> int:
-    """Threads that have a core or wait for one. This shows a hog that is too slow to use much CPU."""
+def running_threads(pid: int) -> tuple[int, int]:
+    """How many threads have a core or wait for one, and the priority of the process.
+
+    This shows a hog that is too slow to use much CPU.
+    """
     record = (ctypes.c_uint32 * 24)()  # struct proc_taskinfo: six 64 bit counters, then twelve of 32 bits
     if sys.platform != "darwin" or libproc().proc_pidinfo(pid, 4, ctypes.c_uint64(0), record, 96) != 96:
-        return 0
-    return int(record[22])
+        return 0, 0
+    return int(record[22]), int(record[23])
 
 
 def ignores_hangup(pid: int) -> bool:
@@ -940,6 +948,7 @@ class CpuGroup:
     hot_since: float | None = None
     slowed_at: float | None = None
     is_lone: bool = False  # slowed although the Mac was not busy
+    is_tried: bool = False  # got its full speed back to see whether it is still a hog, and has been one since
     backoff: int = 1
     rates: dict[psutil.Process, float] = field(default_factory=dict)
 
@@ -1000,8 +1009,13 @@ class CpuGuard:
             rates[group][proc] = max(0.0, seconds[key] - before - collected.get(proc.pid, 0.0)) / elapsed * 100
         if elapsed > 0:
             weight = 1 - math.exp(-elapsed / SMOOTH_SEC)
+            threads = {proc.pid: running_threads(proc.pid) for proc in procs}
             if self.system and system[1] > self.system[1]:
-                self.load += weight * ((system[0] - self.system[0]) / (system[1] - self.system[1]) * 100 - self.load)
+                in_use = (system[0] - self.system[0]) / (system[1] - self.system[1]) * 100
+                # A hot Mac takes cores out of use, and they count as idle. So it is busy as well when
+                # the programs want all cores, however few they get. Background programs do not count.
+                wanted = sum(count for pid, (count, priority) in threads.items() if priority > BACKGROUND_PRIORITY and pid != os.getpid()) / self.cores * 100
+                self.load += weight * (min(max(in_use, wanted), 100) - self.load)
             self.groups = {pgid: group for pgid, group in self.groups.items() if pgid in rates}
             for pgid, members in rates.items():
                 group_state = self.groups.setdefault(pgid, CpuGroup())
@@ -1009,11 +1023,11 @@ class CpuGuard:
                 # Capped, because the whole time of a child that could not be read arrives at once.
                 group_state.usage += weight * (min(sum(members.values()), self.cores * 100) - group_state.usage)
                 if group_state.slowed_at is not None:
-                    group_state.wanted += weight * (sum(running_threads(proc.pid) for proc in members) * 100 - group_state.wanted)
+                    group_state.wanted += weight * (sum(threads[proc.pid][0] for proc in members) * 100 - group_state.wanted)
                 if group_state.usage >= self.args.cpu:
                     group_state.hot_since = group_state.hot_since if group_state.hot_since is not None else now
                 elif group_state.usage < self.args.cpu * 0.7:
-                    group_state.hot_since = None
+                    group_state.hot_since, group_state.is_tried = None, False
             is_busy, is_calm = self.load >= self.args.cpu_high, self.load < self.args.cpu_high - 15
             # Once busy, the Mac stays busy until it is calm. A short dip must not restart the clock.
             if is_busy:
@@ -1050,6 +1064,7 @@ class CpuGuard:
                 self.restore(pgid, group, "it has calmed down")
             elif is_calm or is_starved:
                 self.restore(pgid, group, "the Mac is calm" if is_calm else "to see whether it still needs that much")
+                group.is_tried = not is_calm
                 # Each time it has to be slowed again, it stays slow twice as long: otherwise a
                 # build would swing between full speed and slow until it ends.
                 group.backoff = min(group.backoff * 2, 32)
@@ -1069,7 +1084,10 @@ class CpuGuard:
                     self.kill(pgid, group, protected, now)
                     return
             elif hot_for >= patience and (is_busy or hot_for >= self.args.cpu_time * LONE_FACTOR):
-                self.slow(pgid, group, protected, now, is_lone=not is_busy)
+                # A hog again right after its try at full speed: slowing it down is not enough.
+                is_doomed = group.is_tried and (is_busy or self.args.hunting_mode)
+                if not (is_doomed and self.kill(pgid, group, protected, now)):
+                    self.slow(pgid, group, protected, now, is_lone=not is_busy)
                 return
 
     def targets(self, group: CpuGroup, protected: set[int]) -> list[psutil.Process]:
@@ -1113,7 +1131,7 @@ class CpuGuard:
         if not slowed:  # protected, an AI model, or not ours to change: look again after another full wait
             group.hot_since = now
             return
-        group.slowed_at, group.is_lone, group.wanted = now, is_lone, group.usage
+        group.slowed_at, group.is_lone, group.is_tried, group.wanted = now, is_lone, False, group.usage
         self.wait_until = now + SMOOTH_SEC  # see what it changes before the next one
         log(f"{'[DRY RUN] Would slow' if self.args.dry_run else 'Slowed'} down {self.describe(pgid, group)}")
         self.save_state()
@@ -1125,7 +1143,8 @@ class CpuGuard:
         is_done = self.release({pgid})
         log(f"Back to full speed: group {pgid}, {why}{'' if is_done else '. A child of it may still be slow'}")
 
-    def kill(self, pgid: int, group: CpuGroup, protected: set[int], now: float) -> None:
+    def kill(self, pgid: int, group: CpuGroup, protected: set[int], now: float) -> bool:
+        """End what may be killed in this group. False when that is nothing."""
         doomed = []
         for proc in self.targets(group, protected):
             with contextlib.suppress(psutil.Error, OSError):
@@ -1133,14 +1152,18 @@ class CpuGuard:
                 # in, and jobs that were started with nohup to run for long.
                 if not (SYSTEM_PATHS.match(proc.exe()) or is_claude(proc) or is_keeper(proc) or ignores_hangup(proc.pid)):
                     doomed.append(proc)
-        group.slowed_at = now  # when nothing can be killed, wait as long again
-        self.wait_until = now + BUSY_SEC
+        if group.slowed_at is not None:  # whatever comes of it, wait as long again
+            group.slowed_at = now
+        else:
+            group.hot_since = now
         if not doomed:
-            return
+            return False
+        self.wait_until = now + BUSY_SEC
         text = self.describe(pgid, group)
         doomed.sort(key=lambda proc: proc.create_time(), reverse=True)  # children first
         if end_processes(doomed, "cpu", self.args):
             notify("CPU hog killed", f"{text} and slowing it down did not help.")
+        return True
 
     # ── undoing ──────────────────────────────────────────────────────────────
     # Slow mode spreads by parentage: a child inherits it, also in a process group of its own, and

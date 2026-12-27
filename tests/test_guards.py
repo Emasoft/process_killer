@@ -363,7 +363,8 @@ def test_when_a_slowed_program_gets_its_speed_back_on_a_busy_mac(why: str, resto
     assert (("restore", 125.0) in simulation.run(130, busy=True)) is restored
 
 
-def test_starving_program_is_tried_at_full_speed_and_waits_longer_each_time(simulate: Any) -> None:
+def test_starving_program_is_tried_at_full_speed_and_waits_longer_each_time(simulate: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(pk, "ignores_hangup", lambda pid: True)  # it may not be killed
     simulation = simulate()
     for until in (120, 420, 900):
         simulation.run(until, busy=True)
@@ -371,12 +372,47 @@ def test_starving_program_is_tried_at_full_speed_and_waits_longer_each_time(simu
     assert simulation.events == [("slow", 120.0), ("restore", 300.0), ("slow", 420.0), ("restore", 780.0), ("slow", 900.0)]
 
 
+def test_program_that_has_passed_its_try_is_slowed_down_first_when_it_is_a_hog_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(pk.os, "getpgid", lambda pid: pid)
+    guard, idle = pk.CpuGuard(options()), Fake(1001, 1, 0.0)
+    procs: Any = [idle]
+    guard.groups = {1001: pk.CpuGroup(usage=80, hot_since=0.0, is_tried=True)}
+    for step in range(4):
+        guard.measure(procs, step * 10.0)
+    assert guard.groups[1001].hot_since is None and not guard.groups[1001].is_tried
+
+
+@pytest.mark.parametrize("may_be_killed", [True, False])
+def test_program_that_is_a_hog_again_after_its_try_is_killed_when_it_may_be(may_be_killed: bool, simulate: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(pk, "ignores_hangup", lambda pid: not may_be_killed)
+    simulation = simulate()
+    simulation.run(120, busy=True)
+    simulation.group.hot_since = None  # it starves
+    simulation.run(300, busy=True)
+    assert simulation.run(425, busy=True) == [("slow", 120.0), ("restore", 300.0), ("kill" if may_be_killed else "slow", 420.0)]
+
+
+@pytest.mark.parametrize(("priority", "is_busy"), [(31, True), (pk.BACKGROUND_PRIORITY, False)])
+def test_mac_is_busy_when_programs_wait_for_a_core_although_cores_are_idle(priority: int, is_busy: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A hot Mac takes cores out of use, and they count as idle."""
+    monkeypatch.setattr(pk, "running_threads", lambda pid: (1, priority))
+    monkeypatch.setattr(pk.os, "getpgid", lambda pid: pid)
+    guard = pk.CpuGuard(options())
+    procs: Any = [Fake(pid, 1, 0.0) for pid in range(1001, 1002 + guard.cores)]
+    for step in range(12):
+        monkeypatch.setattr(pk.psutil, "cpu_times", lambda step=step: _times(step * 4.0, step * 6.0))  # 40% in use
+        guard.measure(procs, step * 10.0)
+    assert (guard.busy_since is not None) is is_busy and (guard.load > 95 if is_busy else guard.load < 41)
+
+
 def test_what_a_slowed_program_wants_is_measured(spawn: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     hog, sleeper = spawn(SPIN), spawn(SLEEP)
     until = time.monotonic() + 30
-    while pk.running_threads(sleeper.pid) and time.monotonic() < until:  # it is still on its way to sleep
+    while pk.running_threads(sleeper.pid)[0] and time.monotonic() < until:  # it is still on its way to sleep
         time.sleep(0.1)
-    assert (pk.running_threads(hog.pid), pk.running_threads(sleeper.pid)) == (1, 0)
+    assert (pk.running_threads(hog.pid)[0], pk.running_threads(sleeper.pid)[0]) == (1, 0)
+    os.setpriority(pk.PRIO_DARWIN_PROCESS, hog.pid, pk.PRIO_DARWIN_BG)
+    assert pk.running_threads(hog.pid) == (1, pk.BACKGROUND_PRIORITY)
     monkeypatch.setattr(pk.os, "getpgid", lambda pid: 1001)
     guard = pk.CpuGuard(options())
     guard.groups = {1001: pk.CpuGroup(slowed_at=0.0)}
@@ -644,18 +680,15 @@ def test_editing_a_file_about_mlx_is_not_running_a_model(spawn: Any) -> None:
     assert pk.ai_model_pids([psutil.Process(child.pid)]) == set()
 
 
-@pytest.mark.parametrize("problem", ["silent", "timeout"])
+@pytest.mark.parametrize("problem", ["open files", "mapped files"])
 def test_process_that_cannot_be_inspected_is_spared(problem: str, spawn: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    child = spawn(SLEEP)
-
-    def lsof(command: list[str], **kwargs: Any) -> Any:
-        if problem == "timeout":
-            raise subprocess.TimeoutExpired(command, 15)
-        return SimpleNamespace(returncode=1, stdout="", stderr="")
-
-    monkeypatch.setattr(pk.subprocess, "run", lsof)
-    assert pk.ai_model_pids([psutil.Process(child.pid)]) == {child.pid}
-    assert not pk.AiModels, "only for this time"
+    child = psutil.Process(spawn(SLEEP).pid)
+    assert pk.ai_model_pids([child]) == set()
+    if problem == "open files":
+        monkeypatch.setattr(child, "open_files", lambda: (_ for _ in ()).throw(psutil.AccessDenied(child.pid)))
+    else:
+        monkeypatch.setattr(pk, "libproc", lambda: SimpleNamespace(proc_pidinfo=lambda *a: 0))
+    assert pk.ai_model_pids([child]) == {child.pid}
 
 
 def test_loading_a_model_is_not_a_leak(spawn: Any, monkeypatch: pytest.MonkeyPatch) -> None:
