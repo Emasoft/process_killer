@@ -75,7 +75,8 @@ jobs:
 
       - name: Run tests
         run: |
-          # Create a simple test to verify the script can be imported
+          uv run pytest -q
+          # Verify that the script can be imported
           uv run python -c "import process_killer; print(f'Version: {process_killer.__version__}')"
           # Verify CLI help works
           uv run python process_killer.py --help

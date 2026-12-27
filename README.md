@@ -276,7 +276,7 @@ sudo process-killer --uninstall-daemon
 
 The daemon:
 - Runs in protection mode, unless you add other options to `--install-daemon`
-- Uses the Docker engine selected by your `DOCKER_*` variables, if you pass them through sudo: `sudo --preserve-env=DOCKER_HOST process-killer --docker --install-daemon`
+- With `--docker`, uses the Docker engine selected by `DOCKER_HOST`, `DOCKER_CONTEXT`, `DOCKER_CONFIG`, `DOCKER_TLS_VERIFY` and `DOCKER_CERT_PATH`. sudo removes these variables, so name the ones you use: `sudo --preserve-env=DOCKER_HOST process-killer --docker --install-daemon`
 - Logs to `~/memory_leak_killer.log`
 - Starts automatically at boot
 - Can be controlled via `launchctl`
@@ -334,6 +334,7 @@ uv run pre-commit install
 uv run mypy process_killer.py
 uv run ruff check .
 uv run ruff format --check --line-length=320 .
+uv run pytest
 ```
 
 ### Testing Memory Leaks

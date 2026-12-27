@@ -91,6 +91,9 @@ uv run mypy process_killer.py
 uv run ruff check .
 uv run ruff format --check --line-length=320 .
 
+# Tests (they kill only processes they start themselves)
+uv run pytest
+
 # Import test
 uv run python -c "import process_killer; print(process_killer.__version__)"
 

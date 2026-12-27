@@ -828,38 +828,43 @@ def is_daemon_installed() -> bool:
     return Path(DAEMON_PLIST_PATH).exists()
 
 
-def is_daemon_running() -> bool:
-    """Check if the daemon is currently running."""
-    result = subprocess.run(
-        ["launchctl", "list", "com.memoryleakkiller.monitor"],
-        capture_output=True,
-        check=False,
-        timeout=10,
-    )
-    return result.returncode == 0
-
-
-def change_daemon_state(modern: str, legacy: str, running: bool) -> str | None:
-    """Run launchctl until the daemon is running or stopped, as asked. Returns None, or the error text."""
-    error = ""
-    for command in ([modern, "system", DAEMON_PLIST_PATH], [legacy, DAEMON_PLIST_PATH]):
-        result = subprocess.run(["launchctl", *command], capture_output=True, text=True, check=False, timeout=10)
-        # The legacy commands can exit with 0 after a failure, so look at the daemon itself.
-        # launchd may need a few seconds to stop it.
-        for _ in range(10):
-            if is_daemon_running() == running:
-                return None
-            time.sleep(0.5)
-        error = result.stderr.strip() or error
-    return error or "Unknown error"
+def daemon_pid() -> int | None:
+    """PID of the daemon, 0 when launchd has it loaded but no process runs, None when it is not loaded."""
+    result = subprocess.run(["launchctl", "list", "com.memoryleakkiller.monitor"], capture_output=True, text=True, check=False, timeout=10)
+    if result.returncode != 0:
+        return None
+    match = re.search(r'"PID" = (\d+);', result.stdout)
+    return int(match.group(1)) if match else 0
 
 
 def start_daemon_service() -> str | None:
-    return change_daemon_state("bootstrap", "load", running=True)
+    """Start the daemon. Returns None once it has stayed up for two seconds, or the error text."""
+    error = ""
+    for command in (["bootstrap", "system", DAEMON_PLIST_PATH], ["load", DAEMON_PLIST_PATH]):
+        # The legacy command can exit with 0 after a failure, so look at the daemon itself.
+        result = subprocess.run(["launchctl", *command], capture_output=True, text=True, check=False, timeout=10)
+        error = result.stderr.strip() or error
+        time.sleep(1)
+        pid = daemon_pid()
+        time.sleep(2)
+        if pid and daemon_pid() == pid:
+            return None
+        if pid is not None:
+            return f"it exits right after its start, see {LOG_FILE}"
+    return error or "Unknown error"
 
 
 def stop_daemon_service() -> str | None:
-    return change_daemon_state("bootout", "unload", running=False)
+    """Stop and unload the daemon. Returns None, or the error text."""
+    error = ""
+    for command in (["bootout", "system", DAEMON_PLIST_PATH], ["unload", DAEMON_PLIST_PATH]):
+        result = subprocess.run(["launchctl", *command], capture_output=True, text=True, check=False, timeout=10)
+        error = result.stderr.strip() or error
+        for _ in range(10):  # launchd may need a few seconds
+            if daemon_pid() is None:
+                return None
+            time.sleep(0.5)
+    return error or "Unknown error"
 
 
 def daemon_arguments(args: argparse.Namespace) -> list[str]:
@@ -896,8 +901,10 @@ def install_daemon(args: argparse.Namespace) -> None:
     docker = shutil.which("docker") if args.docker else None
     if docker:
         environment["PATH"] = f"/usr/bin:/bin:/usr/sbin:/sbin:{Path(docker).parent}"
-        # Keep the choice of Docker engine. The config folder defaults to a path below HOME.
-        environment.update({name: value for name, value in os.environ.items() if name.startswith("DOCKER_")})
+        # Keep the choice of Docker engine. Only these names: every user can read the file, and other
+        # DOCKER_ variables can hold passwords. The config folder defaults to a path below HOME.
+        engine = ("DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH")
+        environment.update({name: os.environ[name] for name in engine if name in os.environ})
     plist = {
         "Label": "com.memoryleakkiller.monitor",
         "ProgramArguments": [os.path.abspath(sys.executable), os.path.abspath(__file__), *daemon_arguments(args)],
@@ -928,7 +935,7 @@ def uninstall_daemon() -> None:
         return
 
     # Keep the plist when the daemon does not stop: without it, --stop cannot reach the daemon.
-    if is_daemon_running():
+    if daemon_pid() is not None:
         error = stop_daemon_service()
         if error:
             log(f"Daemon removal failed: {error}")
@@ -948,10 +955,13 @@ def daemon_ctl(action: str) -> None:
         sys.exit(1)
 
     start = action == "load"
-    if is_daemon_running() == start:
-        print("Daemon is already running." if start else "Daemon is not running.")
+    pid = daemon_pid()
+    if start and pid:
+        print("Daemon is already running.")
         return
-
+    if not start and pid is None:
+        print("Daemon is not running.")
+        return
     error = start_daemon_service() if start else stop_daemon_service()
     if error:
         print(f"Failed to {'start' if start else 'stop'} daemon: {error}")
@@ -1153,8 +1163,8 @@ def main() -> None:
             sys.exit("Error: Docker command not found. Please install Docker to use --docker option.")
 
     # Validate arguments
-    if args.high <= args.low:
-        sys.exit(f"Error: --high ({args.high}) must be greater than --low ({args.low})")
+    if not 0 < args.low < args.high <= 100:
+        sys.exit(f"Error: --high ({args.high}) must be greater than --low ({args.low}), and both must be from 1 to 100")
     if args.interval < 1:
         sys.exit("Error: --interval must be at least 1 second")
     if args.history < 2:

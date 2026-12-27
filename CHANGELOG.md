@@ -13,13 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Bug Fixes
 
-- Announce a critical leak only after the process was killed, and log a failed kill
+- Announce a critical leak only after the process was killed, and log a leaking process that could not be killed
 - Log a container as killed only when Docker stopped it
 - Do not keep protecting the process ID of a parent process that has exited
-- Reject option values that crash the monitor, such as `--recent 0`
+- Reject option values that make no sense, such as `--recent 0` or `--high 500`
 - Do not remove the daemon file when the daemon cannot be stopped
-- Report the real result when the daemon is started, stopped or installed
-- Keep the `DOCKER_*` variables when the daemon is installed with `--docker`
+- Report the daemon as started only when its process stays up
+- With `--docker`, keep the variables that select the Docker engine when the daemon is installed
 - Read container memory sizes in TiB
 
 ### Documentation
