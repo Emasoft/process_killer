@@ -1,13 +1,9 @@
 name: Version Bump
 
+# Started by hand only. The rules on main refuse the push of the github-actions bot, so the
+# version is bumped in a pull request and the tag is pushed by the owner.
 on:
-  push:
-    branches: [ main ]
-    paths-ignore:
-      - 'CHANGELOG.md'
-      - '_version.py'
-      - 'pyproject.toml'
-      - '.github/workflows/version-bump.yml'
+  workflow_dispatch:
 
 permissions: {}
 

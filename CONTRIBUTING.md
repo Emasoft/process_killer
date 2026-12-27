@@ -89,7 +89,7 @@ uv run mypy process_killer.py
 
 # Linting
 uv run ruff check .
-uv run black --check .
+uv run ruff format --check --line-length=320 .
 
 # Import test
 uv run python -c "import process_killer; print(process_killer.__version__)"
@@ -208,7 +208,7 @@ import time
 
 data = []
 while True:
-    data.append("x" * 1024 * 1024)  # 1MB per iteration
+    data.append(b"x" * 5 * 1024 * 1024)  # 5MB per iteration
     time.sleep(1)
 ```
 

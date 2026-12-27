@@ -61,10 +61,13 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import importlib.metadata
 import json
 import os
 import platform
+import plistlib
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -80,7 +83,11 @@ import psutil
 try:
     from _version import __version__
 except ImportError:
-    __version__ = "unknown"
+    # The wheel contains only this file, so ask the installed package instead.
+    try:
+        __version__ = importlib.metadata.version("process-killer")
+    except importlib.metadata.PackageNotFoundError:
+        __version__ = "unknown"
 
 # ──────────────────────────── Heuristic defaults ────────────────────────────
 DEF_SAMPLE_INT = 5  # s between samples
@@ -116,7 +123,9 @@ WHITELIST = {
     "launchservicesd",
     # UI core
     "WindowServer",
-    "dock",
+    "Dock",
+    "SystemUIServer",
+    "Spotlight",
     "Finder",
     "ControlCenter",
     "NotificationCenter",
@@ -152,6 +161,7 @@ WHITELIST = {
     "loginwindow",
     "accountsd",
     "sharingd",
+    "coreservicesd",
     "lsd",
     "storeaccountd",
     # Docker daemon itself (but not containers)
@@ -289,9 +299,9 @@ class ProcTracker:
 KillRecord = dict[tuple[str, str], list[float]]  # (proc_name, parent_name) → kill timestamps
 
 # Global state - consider thread safety if ever made concurrent
-ProcessTable: dict[int, ProcTracker] = defaultdict(ProcTracker)
+ProcessTable: defaultdict[int, ProcTracker] = defaultdict(ProcTracker)
 Recidivism: KillRecord = defaultdict(list)
-DockerContainers: dict[str, ProcTracker] = defaultdict(ProcTracker)  # container_id → tracker
+DockerContainers: defaultdict[str, ProcTracker] = defaultdict(ProcTracker)  # container_id → tracker
 
 
 # ─────────────────────────────  Tiny helpers  ───────────────────────────────
@@ -404,6 +414,15 @@ def is_leaking(trk: ProcTracker, slope_limit_bps: float, growth_limit_b: float, 
     slope, growth = window_stats(trk.rss_hist)
     nondecr = sum(1 for i in range(1, len(trk.rss_hist)) if trk.rss_hist[i][1] >= trk.rss_hist[i - 1][1])
     return nondecr / (len(trk.rss_hist) - 1) >= pos_ratio and slope > slope_limit_bps and growth > growth_limit_b
+
+
+def own_process_tree() -> set[int]:
+    """PIDs this tool must never kill: itself and the processes it was started from."""
+    me = psutil.Process()
+    pids = {me.pid}
+    with contextlib.suppress(psutil.Error):
+        pids.update(parent.pid for parent in me.parents())
+    return pids
 
 
 def is_descendant_of_iterm(proc: psutil.Process) -> bool:
@@ -578,6 +597,7 @@ def pressure_relief(args: argparse.Namespace, slope_limit_bps: float) -> None:  
     log(f"Pressure {vm.percent:.1f}%: starting relief")
 
     now = time.time()
+    protected_pids = own_process_tree()
     candidates: list[tuple[float, Any, float, str]] = []  # score, target, slope, type
 
     for proc in psutil.process_iter(["pid", "name", "create_time", "memory_info"]):
@@ -585,7 +605,7 @@ def pressure_relief(args: argparse.Namespace, slope_limit_bps: float) -> None:  
             if not proc.is_running():  # exited, or its PID was reused (see monitor())
                 ProcessTable.pop(proc.pid, None)
                 continue
-            if proc.info["name"] in WHITELIST:
+            if proc.pid in protected_pids or proc.info["name"] in WHITELIST:
                 continue
             if hasattr(args, "iterm_only") and args.iterm_only and not is_descendant_of_iterm(proc):
                 continue
@@ -663,6 +683,8 @@ def monitor(args: argparse.Namespace) -> None:
     if hasattr(args, "docker") and args.docker:
         log("Docker container monitoring enabled")
 
+    protected_pids = own_process_tree()
+
     while True:
         now = time.time()
         vm = psutil.virtual_memory()
@@ -683,6 +705,8 @@ def monitor(args: argparse.Namespace) -> None:
                 # process is seen with its own data again within two cycles.
                 if not proc.is_running():
                     ProcessTable.pop(proc.pid, None)
+                    continue
+                if proc.pid in protected_pids:
                     continue
                 name = proc.info["name"] or ""
                 if name in WHITELIST:
@@ -715,10 +739,11 @@ def monitor(args: argparse.Namespace) -> None:
                     if trk.suspect_runs >= dyn_params.current_confirmations:
                         # Predictive check: will this process likely crash the system?
                         if is_critical_threat(trk, vm.percent, sys_info):
+                            handle_critical_leak(proc, args)
                             kill_process(
                                 proc,
                                 "critical-leak",
-                                slope_mb_min=dyn_params.current_slope * 60 / 1024 / 1024,
+                                slope_mb_min=trk.growth_rate * 60 / 1024 / 1024,
                                 args=args,
                             )
                             ProcessTable.pop(pid, None)
@@ -727,7 +752,7 @@ def monitor(args: argparse.Namespace) -> None:
                             kill_process(
                                 proc,
                                 "leak",
-                                slope_mb_min=dyn_params.current_slope * 60 / 1024 / 1024,
+                                slope_mb_min=trk.growth_rate * 60 / 1024 / 1024,
                                 args=args,
                             )
                             ProcessTable.pop(pid, None)
@@ -735,7 +760,7 @@ def monitor(args: argparse.Namespace) -> None:
                         else:
                             # Log that we detected but didn't kill
                             rss_mb = rss / 1024 / 1024
-                            log(f"Leak detected but not killed (protection mode, RAM {vm.percent:.1f}%): PID {pid} ({name}) rss={rss_mb:.1f}MB slope≈{dyn_params.current_slope * 60 / 1024 / 1024:.1f}MB/min")
+                            log(f"Leak detected but not killed (protection mode, RAM {vm.percent:.1f}%): PID {pid} ({name}) rss={rss_mb:.1f}MB slope≈{trk.growth_rate * 60 / 1024 / 1024:.1f}MB/min")
                 else:
                     if trk.suspect_runs:
                         trk.exempt_until = now + args.cool
@@ -764,6 +789,9 @@ def monitor_docker_containers(args: argparse.Namespace, dyn_params: DynamicParam
         # Track container memory
         trk = DockerContainers[container_id]
         trk.add(memory_bytes)
+
+        if trk.exempt_until > time.time():
+            continue  # in cooldown
 
         if trk.full:
             slope, growth = window_stats(trk.rss_hist)
@@ -816,7 +844,20 @@ def is_daemon_running() -> bool:
     return result.returncode == 0
 
 
-def install_daemon() -> None:
+def daemon_arguments(args: argparse.Namespace) -> list[str]:
+    """Rebuild the command line for the daemon: every option that differs from its default."""
+    parser = build_parser()
+    skip = {"install_daemon", "uninstall_daemon", "start", "stop", "protection_mode"}  # protection mode is the default
+    result: list[str] = []
+    for name, value in vars(args).items():
+        if name in skip or value == parser.get_default(name):
+            continue
+        flag = "--" + name.replace("_", "-")
+        result += [flag] if value is True else [flag, str(value)]
+    return result
+
+
+def install_daemon(args: argparse.Namespace) -> None:
     require_root()
 
     # Check if already installed
@@ -831,25 +872,22 @@ def install_daemon() -> None:
     if not Path(__file__).exists():
         sys.exit(f"Script file not found: {__file__}")
 
-    # Sanitize paths to prevent shell injection
-    safe_python = os.path.abspath(sys.executable)
-    safe_script = os.path.abspath(__file__)
-    plist = f"""<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple Computer//DTD PLIST 1.0//EN"
-"http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>Label</key><string>com.memoryleakkiller.monitor</string>
-  <key>ProgramArguments</key><array>
-    <string>{safe_python}</string>
-    <string>{safe_script}</string>
-  </array>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
-  <key>StandardOutPath</key><string>{LOG_FILE}</string>
-  <key>StandardErrorPath</key><string>{LOG_FILE}</string>
-</dict></plist>
-"""
-    Path(DAEMON_PLIST_PATH).write_text(plist)
+    # launchd runs the daemon with a minimal environment. Without HOME, root would write the log
+    # to /var/root instead of the log file named below. Without PATH, it may not find docker.
+    environment = {"HOME": str(Path.home())}
+    docker = shutil.which("docker") if args.docker else None
+    if docker:
+        environment["PATH"] = f"/usr/bin:/bin:/usr/sbin:/sbin:{Path(docker).parent}"
+    plist = {
+        "Label": "com.memoryleakkiller.monitor",
+        "ProgramArguments": [os.path.abspath(sys.executable), os.path.abspath(__file__), *daemon_arguments(args)],
+        "EnvironmentVariables": environment,
+        "RunAtLoad": True,
+        "KeepAlive": True,
+        "StandardOutPath": str(LOG_FILE),
+        "StandardErrorPath": str(LOG_FILE),
+    }
+    Path(DAEMON_PLIST_PATH).write_bytes(plistlib.dumps(plist))
     os.chmod(DAEMON_PLIST_PATH, 0o644)
 
     # Use modern launchctl bootstrap (macOS 10.10+)
@@ -1171,12 +1209,15 @@ def main() -> None:
     if hasattr(args, "leak_threshold") and (args.leak_threshold < 0 or args.leak_threshold > 100):
         sys.exit("Error: --leak-threshold must be between 0 and 100")
 
-    # propagate history length to existing trackers
-    for trk in ProcessTable.values():
-        trk.rss_hist = deque(maxlen=args.history)
+    # Trackers are created on first use, so the window length has to go into the factories.
+    def new_tracker() -> ProcTracker:
+        return ProcTracker(rss_hist=deque(maxlen=args.history))
+
+    ProcessTable.default_factory = new_tracker
+    DockerContainers.default_factory = new_tracker
 
     if args.install_daemon:
-        install_daemon()
+        install_daemon(args)
     elif args.uninstall_daemon:
         uninstall_daemon()
     elif args.start:
