@@ -582,6 +582,8 @@ def pressure_relief(args: argparse.Namespace, slope_limit_bps: float) -> None:  
 
     for proc in psutil.process_iter(["pid", "name", "create_time", "memory_info"]):
         try:
+            if not proc.is_running():  # exited, or its PID was reused (see monitor())
+                continue
             if proc.info["name"] in WHITELIST:
                 continue
             if hasattr(args, "iterm_only") and args.iterm_only and not is_descendant_of_iterm(proc):
@@ -673,6 +675,12 @@ def monitor(args: argparse.Namespace) -> None:
 
         for proc in psutil.process_iter(["pid", "name", "memory_info", "create_time"]):
             try:
+                # psutil 6+ keeps the cached name and start time of the old process when a PID
+                # is reused. is_running() detects that and drops the cache entry, so the new
+                # process is seen with its own data again within two cycles.
+                if not proc.is_running():
+                    ProcessTable.pop(proc.pid, None)
+                    continue
                 name = proc.info["name"] or ""
                 if name in WHITELIST:
                     continue

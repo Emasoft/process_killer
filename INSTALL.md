@@ -19,7 +19,7 @@ pip install -r requirements.txt
 Or install manually:
 
 ```bash
-pip install psutil>=5.9.0
+pip install 'psutil>=5.9.0,<8.0.0'
 ```
 
 ### Docker Support (Optional)
