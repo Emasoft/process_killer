@@ -181,7 +181,12 @@ jobs:
       - name: Run linting with detailed output
         run: uv run ruff check . --output-format=github
 
-      - name: Check for security vulnerabilities
+      - name: Check dependencies for known vulnerabilities
+        env:
+          OSV_VERSION: 2.8.1
+          OSV_SHA256: 57f5f728d1d2e5fe74c38e9e900d3ce707316b206360cfc3a798eb997d183b1f
         run: |
-          uv pip install safety
-          uv run safety check || true  # Don't fail on vulnerabilities, just report
+          curl -fsSL -o /tmp/osv-scanner "https://github.com/google/osv-scanner/releases/download/v${OSV_VERSION}/osv-scanner_linux_amd64"
+          echo "${OSV_SHA256}  /tmp/osv-scanner" | sha256sum -c -
+          chmod +x /tmp/osv-scanner
+          /tmp/osv-scanner scan source --lockfile uv.lock
