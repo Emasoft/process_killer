@@ -8,7 +8,7 @@
 [![macOS](https://img.shields.io/badge/platform-macOS-lightgrey)](https://www.apple.com/macos/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Development Status](https://img.shields.io/badge/status-alpha-red)](https://github.com/Emasoft/process_killer)
-[![Code style: black](https://img.shields.io/badge/code%20style-black-000000.svg)](https://github.com/psf/black)
+[![Code style: ruff](https://img.shields.io/badge/code%20style-ruff-000000.svg)](https://github.com/astral-sh/ruff)
 [![Checked with mypy](http://www.mypy-lang.org/static/mypy_badge.svg)](http://mypy-lang.org/)
 [![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
 
@@ -286,7 +286,7 @@ The daemon:
 
 The following critical system processes are never killed:
 - kernel_task, launchd, loginwindow
-- WindowServer, coreservicesd, systemd
+- WindowServer, coreservicesd
 - mds, mdworker, Spotlight
 - Finder, Dock, SystemUIServer
 - And many more system-critical processes
@@ -332,7 +332,7 @@ uv run pre-commit install
 # Run tests
 uv run mypy process_killer.py
 uv run ruff check .
-uv run black --check .
+uv run ruff format --check --line-length=320 .
 ```
 
 ### Testing Memory Leaks
@@ -344,7 +344,7 @@ import time
 
 data = []
 while True:
-    data.append("x" * 1024 * 1024)  # 1MB per iteration
+    data.append(b"x" * 5 * 1024 * 1024)  # 5MB per iteration
     time.sleep(1)
 ```
 

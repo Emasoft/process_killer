@@ -5,12 +5,35 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.1.0] - 2026-12-27
 
-### Miscellaneous
+### Features
 
-- Update gitignore and sync lockfile
-- Update all dependencies to latest versions
+- The daemon keeps the options given with `--install-daemon`
+- The tool never kills itself or the processes it was started from
+
+### Bug Fixes
+
+- `--history` now takes effect
+- Protect the Dock, SystemUIServer, Spotlight and coreservicesd
+- Log the measured growth rate of a killed process, not the threshold
+- Show the notification for critical leaks
+- Respect the cooldown for Docker containers
+- Write the daemon log to the home folder of the user who installed it
+- Handle reused process IDs
+- Report the correct version when installed as a package
+- Improve daemon management with proper error handling
+
+### Dependencies
+
+- Support psutil 7
+- Update all other dependencies
+
+### CI/CD
+
+- Limit workflow permissions and pin all actions
+- Replace safety with OSV-Scanner
+- Replace the retired Intel Mac runner
 
 ## [1.0.1] - 2025-07-03
 
