@@ -4,7 +4,7 @@ title: Keep the Mac responsive - CPU hogs, strays, zombies, AI models
 column: dev
 status: tasked
 created: 2026-12-27T19:40:22+0100
-updated: 2026-12-27T23:23:04+0100
+updated: 2026-12-27T23:29:57+0100
 current-owner: main-agent@process-killer
 created-by: main-agent@process-killer
 task-type: feature
@@ -62,6 +62,7 @@ The README describes the behaviour. Decisions behind it:
 - 2026-12-27, 23:00: the real run of ae3b609 uses --cpu 10, not the default 90, because 8 planted endless loops got only 11 to 75 percent of a core before. It was lowered after that result, so a pass shows that slowing, trying and killing work under a real overload, not that the default limit finds such a hog. Whether it does depends on the load: the same group reached 98 percent of a core in a later sample.
 - 2026-12-27, 23:08: that run did not kill the hog, because the guard was shown only the 16 planted programs and so took the Mac for calm. In the repeat it sees every process and is barred from touching any but the planted ones. Checked on its own with the full list: 58 to 101 normal threads wanted a core, and the guard called the Mac busy.
 - 2026-12-27, 23:09 to 23:23, real run of ae3b609 with --cpu 10 at a load of 121 to 170, the guard seeing the whole Mac: hog group slowed after 3 min 5 s, to 0 percent of a core, tried after 3 min 10 s more, killed 2 min 12 s later, 8 min 27 s after the start (limits 4 and 12 minutes). The program that had turned light got its speed back and lived. own cost with real slowing: 1.96% of a core, helpers not measured (psutil reports 0 for them on macOS), 1088 processes. Touched something else: [].
+- Limits of what the real run of 23:09 shows. The hog read 32 to 84 percent of a core during its try, so the default --cpu 90 would very probably not have killed it. Other programs were protected beforehand, so it says nothing about the choice of targets; the dry run does. My own tests ran at the same time and were part of the load. The hot-Mac rule is shown by the kill after samples of 55 to 74 percent CPU in use, not by the separate check at 23:06, where 91 to 98 percent was in use. The cost limit is not yet met: helpers were not counted. Before the merge: all 58 protection checks again on the final tests, and the real run again with helpers counted.
 
 ## Not verified
 Run as root, app in front and launchd jobs as root, a real AI model under load, relief of a really overloaded Mac.
