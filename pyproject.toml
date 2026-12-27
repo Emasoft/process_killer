@@ -35,8 +35,8 @@ dev = [
     "ruff>=0.17.8",
     "mypy>=2.5.0",
     "types-psutil",
-    "pre-commit>=4.6.2",
-    "safety>=3.8.1",
+    # Not on Python 3.10: there it pulls in a filelock version with known vulnerabilities.
+    "pre-commit>=4.6.2; python_version >= '3.11'",
     "commitizen>=4.21.0",
 ]
 
