@@ -1,10 +1,10 @@
 ---
 trdd-id: EFSDSDT1
 title: Keep the Mac responsive - CPU hogs, strays, zombies, AI models
-column: dev
+column: testing
 status: tasked
 created: 2026-12-27T19:40:22+0100
-updated: 2026-12-27T23:29:57+0100
+updated: 2026-12-27T23:47:07+0100
 current-owner: main-agent@process-killer
 created-by: main-agent@process-killer
 task-type: feature
@@ -70,3 +70,4 @@ Run as root, app in front and launchd jobs as root, a real AI model under load, 
 ## Approval log
 
 - 2026-12-27T19:40:22+0100 — MANDATE issued by main-agent@process-killer (min-approval-requirement: none). Pre-approved: issuer authority >= required approver. No approval request was sent.
+- 2026-12-27T23:47:07+0100 — column → testing. Code complete at f5f9d5f. Waiting for GitHub, the one-hour dry run, the real run with full cost, and 58 protection checks.
