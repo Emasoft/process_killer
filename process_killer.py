@@ -583,6 +583,7 @@ def pressure_relief(args: argparse.Namespace, slope_limit_bps: float) -> None:  
     for proc in psutil.process_iter(["pid", "name", "create_time", "memory_info"]):
         try:
             if not proc.is_running():  # exited, or its PID was reused (see monitor())
+                ProcessTable.pop(proc.pid, None)
                 continue
             if proc.info["name"] in WHITELIST:
                 continue
