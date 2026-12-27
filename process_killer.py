@@ -82,6 +82,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TypedDict
 
 import psutil
@@ -121,10 +122,7 @@ ADJUST_INTERVAL_SEC = 30  # how often to adjust parameters
 LOG_FILE = Path.home() / "memory_leak_killer.log"
 DAEMON_PLIST_PATH = "/Library/LaunchDaemons/com.memoryleakkiller.monitor.plist"
 
-# psutil keeps one object per process and replaces its `info` on every listing. All listings must
-# therefore ask for the same fields, or one of them takes away what another one still needs.
-# Reading "ppid" makes psutil check whether a PID was reused, and leave out the old process then. To
-# ask is_running() again for each process cost a quarter of a cycle.
+# What list_processes() finds out about each process.
 LISTED = ["pid", "ppid", "name", "status", "memory_info", "create_time", "cpu_times"]
 
 # ──────────────────────  Critical processes never to kill  ──────────────────
@@ -302,6 +300,7 @@ class ProcTracker:
     suspect_runs: int = 0
     exempt_until: float = 0.0
     growth_rate: float = 0.0  # Track growth rate for predictive killing
+    started: float | None = None  # start time of the process
 
     @property
     def full(self) -> bool:
@@ -629,7 +628,7 @@ def pressure_relief(args: argparse.Namespace, slope_limit_bps: float) -> None:  
     models: set[int] = set()
     if vm.percent < RAM_CRITICAL_PCT:
         # A loaded AI model is meant to fill the memory. Spare it, and do not kill everything else for it.
-        sizes = {proc: footprint(proc.pid) for proc in psutil.process_iter()}
+        sizes = {proc: footprint(proc.pid) for proc in list_processes()}
         models = ai_model_pids(proc for proc, size in sizes.items() if size >= BIG_PROCESS)
         share = sum(size for proc, size in sizes.items() if proc.pid in models) / vm.total * 100
         if vm.percent - share < args.high:
@@ -637,13 +636,13 @@ def pressure_relief(args: argparse.Namespace, slope_limit_bps: float) -> None:  
 
     print(f"[PRESSURE] RAM {vm.percent:.1f}% ≥ {args.high}%—relieving…")
     log(f"Pressure {vm.percent:.1f}%: starting relief")
-    descendants = count_descendants({proc.pid: proc.info["ppid"] for proc in psutil.process_iter(LISTED)})
+    descendants = count_descendants({proc.pid: proc.info["ppid"] for proc in list_processes()})
 
     now = time.time()
     protected_pids = own_process_tree()
     candidates: list[tuple[float, psutil.Process | tuple[str, str], float]] = []  # score, process or (container id, name), slope
 
-    for proc in psutil.process_iter(LISTED):
+    for proc in list_processes():
         try:
             if proc.pid in protected_pids or proc.pid in models or is_exempt(proc, args):
                 continue
@@ -737,6 +736,7 @@ AI_FILE = re.compile(r"/(libmlx|mlx\.metallib|libllama|libggml|libwhisper|libsta
 
 ProcKey = tuple[int, float]  # PID and start time: a reused PID is another process
 AiModels: set[ProcKey] = set()  # processes found to run an AI model
+KnownProcesses: dict[ProcKey, tuple[psutil.Process, float, str, str]] = {}  # from the last listing, by PID and start: process, start as psutil has it, short and full name
 
 
 def key_of(proc: psutil.Process) -> ProcKey:
@@ -803,6 +803,63 @@ def seconds_per_tick() -> float:
     ratio = (ctypes.c_uint32 * 2)()
     libc().mach_timebase_info(ratio)
     return ratio[0] / ratio[1] / 1e9
+
+
+def process_table() -> list[tuple[int, int, float, int, str]] | None:
+    """PID, parent, start time, state and short name of all processes, with one question to macOS.
+
+    None when this is not macOS, or when the answer does not have the layout it had until now.
+    """
+    if sys.platform != "darwin":
+        return None
+    mib, size, record = (ctypes.c_int * 3)(1, 14, 0), ctypes.c_size_t(0), 648  # KERN_PROC_ALL, sizeof(struct kinfo_proc)
+    libc().sysctl(mib, 3, None, ctypes.byref(size), None, 0)
+    size.value += 200 * record  # for processes that start in between
+    answer = ctypes.create_string_buffer(size.value)
+    if libc().sysctl(mib, 3, answer, ctypes.byref(size), None, 0) != 0:
+        return None
+    raw, rows = answer.raw[: size.value], []
+    for at in range(0, len(raw) - record + 1, record):
+        seconds, microseconds = struct.unpack_from("=qi", raw, at)
+        pid, ppid = struct.unpack_from("=i", raw, at + 40)[0], struct.unpack_from("=i", raw, at + 560)[0]
+        rows.append((pid, ppid, seconds + microseconds / 1e6, raw[at + 36], raw[at + 243 : at + 260].split(b"\0")[0].decode(errors="replace")))
+    return rows if any(row[:2] == (os.getpid(), os.getppid()) for row in rows) else None
+
+
+def list_processes() -> list[psutil.Process]:
+    """All processes, each with the fields of LISTED in `info`, as from psutil.process_iter().
+
+    psutil asks macOS several times about each process. With 1100 processes that took 100 ms, 2 percent
+    of a core all the time; this takes 5. Every listing replaces the `info` of the processes.
+    """
+    rows = process_table()
+    if rows is None:
+        return list(psutil.process_iter(LISTED))
+    known, listed = dict(KnownProcesses), []
+    KnownProcesses.clear()
+    usage = (ctypes.c_uint64 * 12)()  # struct proc_taskinfo: virtual and resident size, user and system time
+    for pid, ppid, started, state, short_name in sorted(rows):
+        try:
+            proc, created, seen_as, name = known.get((pid, started)) or (psutil.Process(pid), None, None, "")
+            if created is None:
+                created = proc.create_time()
+            if seen_as != short_name:  # new, or it runs another program now
+                name = proc.name()
+        except psutil.Error:  # it has ended
+            continue
+        KnownProcesses[pid, started] = proc, created, short_name, name
+        is_readable = libproc().proc_pidinfo(pid, 4, ctypes.c_uint64(0), usage, 96) == 96
+        proc.info = {
+            "pid": pid,
+            "ppid": ppid,
+            "name": name,
+            "status": psutil.STATUS_ZOMBIE if state == 5 else psutil.STATUS_RUNNING,
+            "create_time": created,
+            "memory_info": SimpleNamespace(rss=usage[1]) if is_readable else None,
+            "cpu_times": SimpleNamespace(user=usage[2] * seconds_per_tick(), system=usage[3] * seconds_per_tick()) if is_readable else None,
+        }
+        listed.append(proc)
+    return listed
 
 
 def finished_children_seconds(pid: int) -> float:
@@ -1208,7 +1265,7 @@ class CpuGuard:
         for _ in range(10):  # until a search finds nothing new: normally the first, or the second
             known = set(self.touched)
             self.full_speed([key for key, owner in self.touched.items() if owners is None or owner in owners])
-            self.follow_children(list(psutil.process_iter(LISTED)))
+            self.follow_children(list_processes())
             if self.touched.keys() <= known and (self.is_unsure or not self.ending):
                 break
         else:
@@ -1265,7 +1322,7 @@ class CpuGuard:
             log(f"Cannot read what was slowed down before the crash: {e}")
         else:
             self.full_speed(touched)
-            lost = self.lost_children(psutil.process_iter(LISTED), since)
+            lost = self.lost_children(list_processes(), since)
             if lost is None:
                 log("launchd did not answer: a process may still be slow since the crash")
                 return  # with the state file in place, for the next start
@@ -1489,7 +1546,7 @@ def monitor_loop(args: argparse.Namespace, sys_info: SystemInfo, dyn_params: Dyn
 
         listed_pids: set[int] = set()
         listed: list[psutil.Process] = []
-        for proc in psutil.process_iter(LISTED):
+        for proc in list_processes():
             listed_pids.add(proc.pid)
             try:
                 listed.append(proc)
@@ -1511,6 +1568,10 @@ def monitor_loop(args: argparse.Namespace, sys_info: SystemInfo, dyn_params: Dyn
                     continue  # warm-up grace
 
                 trk = ProcessTable[pid]
+                if trk.started not in (None, create_time):  # a new process with the PID of one that has ended
+                    del ProcessTable[pid]
+                    trk = ProcessTable[pid]
+                trk.started = create_time
                 trk.add(rss)
 
                 if trk.exempt_until > now:

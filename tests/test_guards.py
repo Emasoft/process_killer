@@ -23,12 +23,11 @@ import pytest
 
 import process_killer as pk
 
-ATTRS = pk.LISTED
 READY = "print('ready', flush=True)\n"
 SPIN = READY + "while True: pass"
 SLEEP = READY + "import time\ntime.sleep(60)"
 UID = os.getuid()
-ALL_PROCESSES = psutil.process_iter
+ALL_PROCESSES = pk.list_processes
 ORPHANS: set[int] = set()  # the only processes without a parent that the guards get to see, so that two test runs do not disturb each other
 
 pytestmark = pytest.mark.skipif(UID == 0, reason="must not run as root")
@@ -43,7 +42,7 @@ def isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(pk.SystemInfo, "optimize_params", lambda self, args: None)
     pk.AiModels.clear()
     ORPHANS.clear()
-    monkeypatch.setattr(pk.psutil, "process_iter", lambda attrs=None: (proc for proc in ALL_PROCESSES(attrs) if getattr(proc, "info", {}).get("ppid") != 1 or proc.pid in ORPHANS))
+    monkeypatch.setattr(pk, "list_processes", lambda: [proc for proc in ALL_PROCESSES() if proc.info["ppid"] != 1 or proc.pid in ORPHANS])
 
 
 @pytest.fixture
@@ -95,7 +94,7 @@ def options(*argv: str) -> argparse.Namespace:
 
 
 def snapshot(*pids: int) -> list[psutil.Process]:
-    return [proc for proc in psutil.process_iter(ATTRS) if proc.pid in pids]
+    return [proc for proc in pk.list_processes() if proc.pid in pids]
 
 
 def log_text() -> str:
@@ -569,7 +568,7 @@ def test_real_loop_slows_a_hog_and_frees_the_job_it_left_behind(spawn: Any, monk
     def job() -> int:
         return int(pid_file.read_text() or 0) if pid_file.exists() else 0
 
-    monkeypatch.setattr(pk.psutil, "process_iter", lambda attrs=None: (p for p in ALL_PROCESSES(attrs) if p.pid in (hog.pid, job())))
+    monkeypatch.setattr(pk, "list_processes", lambda: [p for p in ALL_PROCESSES() if p.pid in (hog.pid, job())])
     monkeypatch.setattr(pk, "pressure_relief", lambda *a: None)
     monkeypatch.setattr(pk, "SMOOTH_SEC", 2)
     monkeypatch.setattr(pk, "LONE_FACTOR", 1)
@@ -660,8 +659,8 @@ def test_short_dip_does_not_restart_the_busy_clock(monkeypatch: pytest.MonkeyPat
 def test_guards_survive_a_cycle_with_memory_pressure(spawn: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     """All listings share the objects of psutil, so one must not take away the fields another needs."""
     child, killed = spawn(SPIN), []
-    real = psutil.process_iter
-    monkeypatch.setattr(pk.psutil, "process_iter", lambda attrs=None: (p for p in real(attrs) if p.pid in (child.pid, os.getpid())))
+    real = pk.list_processes
+    monkeypatch.setattr(pk, "list_processes", lambda: [p for p in real() if p.pid in (child.pid, os.getpid())])
     monkeypatch.setattr(pk.psutil, "virtual_memory", lambda: SimpleNamespace(percent=95.0, total=64 * 1024**3))
     monkeypatch.setattr(pk, "ai_model_pids", lambda procs: set())
     monkeypatch.setattr(pk, "kill_process", lambda proc, *a, **k: killed.append(proc.pid))
@@ -704,8 +703,8 @@ def test_process_that_cannot_be_inspected_is_spared(problem: str, spawn: Any, mo
 
 def test_loading_a_model_is_not_a_leak(spawn: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     child, killed = spawn(SLEEP), []
-    real = psutil.process_iter
-    monkeypatch.setattr(pk.psutil, "process_iter", lambda attrs=None: (p for p in real(attrs) if p.pid == child.pid))
+    real = pk.list_processes
+    monkeypatch.setattr(pk, "list_processes", lambda: [p for p in real() if p.pid == child.pid])
     monkeypatch.setattr(pk, "is_leaking", lambda *a, **k: True)
     monkeypatch.setattr(pk, "is_critical_threat", lambda *a: True)
     monkeypatch.setattr(pk, "pressure_relief", lambda *a: None)
@@ -723,8 +722,8 @@ def test_loading_a_model_is_not_a_leak(spawn: Any, monkeypatch: pytest.MonkeyPat
 @pytest.mark.parametrize(("percent", "model_gb", "relief"), [(92.0, 30, False), (92.0, 0, True), (98.0, 30, True)])
 def test_memory_of_a_model_does_not_start_pressure_relief(percent: float, model_gb: int, relief: bool, spawn: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     model, other, killed = spawn(SLEEP), spawn(SLEEP), []
-    real = psutil.process_iter
-    monkeypatch.setattr(pk.psutil, "process_iter", lambda attrs=None: (p for p in real(attrs) if p.pid in (model.pid, other.pid)))
+    real = pk.list_processes
+    monkeypatch.setattr(pk, "list_processes", lambda: [p for p in real() if p.pid in (model.pid, other.pid)])
     monkeypatch.setattr(pk.psutil, "virtual_memory", lambda: SimpleNamespace(percent=percent, total=64 * 1024**3))
     monkeypatch.setattr(pk, "footprint", lambda pid: model_gb * 1024**3 if pid == model.pid else 0)
     monkeypatch.setattr(pk, "ai_model_pids", lambda procs: {proc.pid for proc in procs if proc.pid == model.pid})

@@ -83,8 +83,8 @@ def one_cycle(args: argparse.Namespace, monkeypatch: pytest.MonkeyPatch) -> None
 
 
 def only(monkeypatch: pytest.MonkeyPatch, pid: int) -> None:
-    real = psutil.process_iter
-    monkeypatch.setattr(pk.psutil, "process_iter", lambda attrs=None: (p for p in real(attrs) if p.pid == pid))
+    real = pk.list_processes
+    monkeypatch.setattr(pk, "list_processes", lambda: [p for p in real() if p.pid == pid])
 
 
 # ── killing ──────────────────────────────────────────────────────────────────
@@ -159,11 +159,41 @@ def test_reused_pid_and_exited_pid_lose_their_samples(spawn: Any, monkeypatch: p
     pk.ProcessTable[exited].add(1)
     one_cycle(args, monkeypatch)
     assert exited not in pk.ProcessTable and child.pid in pk.ProcessTable
-    cached: Any = next(p for p in psutil.process_iter() if p.pid == child.pid)
-    cached._ident = (child.pid, cached._ident[1] - 1000)
-    if psutil.version_info[0] >= 6:
-        one_cycle(args, monkeypatch)
-        assert child.pid not in pk.ProcessTable
+    samples = pk.ProcessTable[child.pid].rss_hist
+    assert len(samples) == 1
+    one_cycle(args, monkeypatch)
+    assert len(samples) == 2
+    rows = pk.process_table() or []
+    monkeypatch.setattr(pk, "process_table", lambda: [(pid, ppid, start - 1000 * (pid == child.pid), *rest) for pid, ppid, start, *rest in rows])
+    monkeypatch.setattr(psutil.Process, "create_time", lambda self: 1.0 if self.pid == child.pid else 2.0)
+    one_cycle(args, monkeypatch)
+    assert len(pk.ProcessTable[child.pid].rss_hist) == 1, "a new process with the same PID starts from nothing"
+
+
+def test_listing_agrees_with_psutil(monkeypatch: pytest.MonkeyPatch) -> None:
+    zombie = subprocess.Popen(["/usr/bin/true"])
+    until = time.monotonic() + 30
+    while psutil.Process(zombie.pid).status() != psutil.STATUS_ZOMBIE and time.monotonic() < until:
+        time.sleep(0.05)
+    pk.KnownProcesses.clear()
+    try:
+        for _ in ("first look", "with what is known from it"):
+            mine = {proc.pid: dict(proc.info) for proc in pk.list_processes()}
+            with monkeypatch.context() as patched:
+                patched.setattr(pk, "process_table", lambda: None)  # not macOS, or another layout
+                theirs = {proc.pid: dict(proc.info) for proc in pk.list_processes()}
+            both = {pid for pid in mine.keys() & theirs.keys() if psutil.pid_exists(pid)}
+            assert len(both) > 0.9 * len(theirs)
+            same = [pid for pid in both if all(mine[pid][key] == theirs[pid][key] for key in ("ppid", "name", "create_time"))]
+            assert len(same) > 0.98 * len(both), "some change their name or parent in between"
+            assert any(len(mine[pid]["name"]) > 16 for pid in same), "macOS cuts names, psutil completes them"
+            assert all((mine[pid]["memory_info"] is None) == (theirs[pid]["memory_info"] is None) for pid in same)
+            assert mine[zombie.pid]["status"] == psutil.STATUS_ZOMBIE and mine[zombie.pid]["memory_info"] is None
+            me, other = mine[os.getpid()], theirs[os.getpid()]
+            assert me.keys() == other.keys() and abs(me["memory_info"].rss - other["memory_info"].rss) < 20 * 1024**2
+            assert abs(me["cpu_times"].user + me["cpu_times"].system - other["cpu_times"].user - other["cpu_times"].system) < 2
+    finally:
+        zombie.wait()
 
 
 def test_whitelist_uses_the_real_process_names() -> None:
