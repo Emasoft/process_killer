@@ -10,7 +10,7 @@ on:
 
 env:
   PYTHON_VERSION: '3.12'
-  UV_VERSION: '0.5.11'
+  UV_VERSION: '0.14.0'
 
 # No token access by default. Each job asks for what it needs.
 permissions: {}
@@ -43,7 +43,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, macos-13]  # ARM64 and Intel Macs
+        os: [macos-latest, macos-26-intel]  # ARM64 and Intel Macs
         python-version: ['3.10', '3.11', '3.12']
 
     steps:
@@ -83,7 +83,7 @@ jobs:
       - name: Test Docker detection (if available)
         run: |
           if command -v docker &> /dev/null; then
-            uv run python process_killer.py --help | grep -q "docker"
+            grep -q "docker" <<< "$(uv run python process_killer.py --help)"
             echo "Docker support verified"
           else
             echo "Docker not available, skipping"

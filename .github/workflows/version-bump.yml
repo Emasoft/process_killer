@@ -34,7 +34,7 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: '0.5.11'
+          version: '0.14.0'
 
       - name: Install dependencies
         run: |
@@ -54,20 +54,20 @@ jobs:
           if [ -z "$LAST_TAG" ]; then
             COMMITS=$(git log --pretty=format:"%s" --no-merges)
           else
-            COMMITS=$(git log ${LAST_TAG}..HEAD --pretty=format:"%s" --no-merges)
+            COMMITS=$(git log "${LAST_TAG}..HEAD" --pretty=format:"%s" --no-merges)
           fi
 
           # Check for breaking changes
-          if echo "$COMMITS" | grep -qiE "^(breaking|break|BREAKING CHANGE|BREAKING):"; then
-            echo "bump=major" >> $GITHUB_OUTPUT
+          if grep -qiE "^(breaking|break|BREAKING CHANGE|BREAKING):" <<< "$COMMITS"; then
+            echo "bump=major" >> "$GITHUB_OUTPUT"
             echo "Detected breaking change"
           # Check for features (non-breaking changes)
-          elif echo "$COMMITS" | grep -qE "^feat(\(.+\))?:"; then
-            echo "bump=minor" >> $GITHUB_OUTPUT
+          elif grep -qE "^feat(\(.+\))?:" <<< "$COMMITS"; then
+            echo "bump=minor" >> "$GITHUB_OUTPUT"
             echo "Detected feature"
           # Everything else is a patch
           else
-            echo "bump=patch" >> $GITHUB_OUTPUT
+            echo "bump=patch" >> "$GITHUB_OUTPUT"
             echo "Detected patch"
           fi
 
@@ -77,7 +77,7 @@ jobs:
           BUMP: ${{ steps.bump_type.outputs.bump }}
         run: |
           cz bump --increment "$BUMP" --yes
-          echo "version=$(cz version -p)" >> $GITHUB_OUTPUT
+          echo "version=$(cz version -p)" >> "$GITHUB_OUTPUT"
 
       - name: Push changes
         env:
