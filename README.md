@@ -255,7 +255,7 @@ What keeps the CPU full for a long time makes the Mac unresponsive, even when no
 
 Full speed comes back when the group no longer wants the CPU, when it is the app in front, when the Mac has been calm for a minute, and when the tool stops.
 
-While the Mac is overloaded, a slowed program can come almost to a halt. That is the purpose for a hog, but a program that needs only a little by now stands still as well, and the two look the same. So each gets a try at full speed after `--cpu-kill-time` seconds. If it is a hog again for `--cpu-time` seconds, it is killed. One that is never killed is slowed down again, and waits twice as long for the next try. A Claude Code session is released as soon as it uses less than about two thirds of `--cpu`.
+While the Mac is overloaded, a slowed program can come almost to a halt. That is the purpose for a hog, but a program that needs only a little by now stands still as well, and the two look the same. So each gets a try at full speed after `--cpu-kill-time` seconds. If it is a hog again for `--cpu-time` seconds, and the Mac is still busy, it is killed. In hunting mode it is killed on a Mac that is not busy as well. One that is never killed is slowed down again, and waits twice as long for the next try. A Claude Code session is released as soon as it uses less than about two thirds of `--cpu`.
 
 A hot Mac takes cores out of use, and is then full although much of the CPU looks idle. So the Mac also counts as busy when its programs want all cores. When many small programs fill it together, none of them is a hog, and this part does nothing.
 
