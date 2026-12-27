@@ -341,6 +341,7 @@ Create a test script:
 ```python
 # memory_leak_test.py
 import time
+
 data = []
 while True:
     data.append("x" * 1024 * 1024)  # 1MB per iteration

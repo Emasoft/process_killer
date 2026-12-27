@@ -8,4 +8,4 @@
 # Process and system utilities library
 # psutil provides cross-platform access to process and system information
 # Version 5.9.0+ required for macOS compatibility and memory_info() support
-psutil>=5.9.0,<6.0.0
+psutil>=5.9.0,<8.0.0

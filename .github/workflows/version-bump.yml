@@ -35,10 +35,11 @@ jobs:
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: '0.14.0'
+          enable-cache: false  # this job can write to the repository
 
       - name: Install dependencies
         run: |
-          uv pip install --system commitizen
+          uv pip install --system commitizen==4.21.2
 
       - name: Configure git
         run: |

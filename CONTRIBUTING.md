@@ -205,6 +205,7 @@ Use memory-consuming test scripts:
 ```python
 # memory_hog.py - Test script for leak detection
 import time
+
 data = []
 while True:
     data.append("x" * 1024 * 1024)  # 1MB per iteration
