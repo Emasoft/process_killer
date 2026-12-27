@@ -325,7 +325,7 @@ def test_speed_is_given_back_on_exit_and_after_a_crash(spawn: Any, monkeypatch: 
 STARTS_JOB = READY + "import subprocess, sys, threading, time\nsys.stdin.readline()\nkid = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True)\nprint(kid.pid, flush=True)\nwhile True: pass"
 
 
-@pytest.mark.parametrize("end", ["calm", "exit", "crash", "calm-and-parent-died", "exit-and-parent-died", "crash-and-parent-died"])
+@pytest.mark.parametrize("end", ["calm", "exit", "crash", "calm-and-parent-died", "exit-and-parent-died", "crash-and-parent-died", "next-cycle-and-parent-died"])
 def test_child_in_another_group_gets_its_speed_back_too(end: str, spawn: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     parent = spawn(STARTS_JOB, stdin=subprocess.PIPE)
     procs = snapshot(parent.pid)
@@ -344,7 +344,12 @@ def test_child_in_another_group_gets_its_speed_back_too(end: str, spawn: Any, mo
         else:  # before the guard has seen the child
             parent.kill()
             parent.wait()
-        if end.startswith("calm"):
+        if end.startswith("next-cycle"):  # what the loop does: the group is gone, then comes a cycle
+            guard.groups.clear()
+            guard.cycle(snapshot(parent.pid, child.pid), set(), 5.0)
+            assert not pk.is_slowed(child.pid), "before a restore, an exit or a crash"
+            guard.close()
+        elif end.startswith("calm"):
             guard.restore(parent.pid, guard.groups[parent.pid], "test")
         elif end.startswith("exit"):
             guard.close()
@@ -355,6 +360,16 @@ def test_child_in_another_group_gets_its_speed_back_too(end: str, spawn: Any, mo
         assert "died" in end or not pk.is_slowed(parent.pid)
     finally:
         child.kill()
+
+
+def test_slow_job_of_launchd_is_not_taken_for_a_lost_child(orphan: Any, spawn: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    known, job = spawn(SLEEP), orphan()
+    monkeypatch.setattr(pk, "launchd_jobs", lambda uids: ({job.pid}, set(uids)))
+    os.setpriority(pk.PRIO_DARWIN_PROCESS, job.pid, pk.PRIO_DARWIN_BG)
+    guard = pk.CpuGuard(options())
+    guard.touched[pk.key_of(psutil.Process(known.pid))] = known.pid
+    guard.close()
+    assert pk.is_slowed(job.pid)
 
 
 def test_child_gets_its_speed_back_when_its_group_has_ended(spawn: Any, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -620,6 +635,26 @@ def test_few_zombies_are_only_logged_once(spawn: Any) -> None:
 
 
 # ── small parts ──────────────────────────────────────────────────────────────
+def test_exempt_knows_scripts_modules_and_containers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    script = tmp_path / "server.py"
+    script.write_text("import time\ntime.sleep(60)")
+    server = subprocess.Popen([sys.executable, str(script)])
+    try:
+        time.sleep(0.3)
+        proc = psutil.Process(server.pid)
+        assert pk.is_exempt(proc, options("--exempt", "server.py"))
+        assert pk.is_exempt(proc, options("--exempt", proc.name()))
+        assert not pk.is_exempt(proc, options("--exempt", "other.py")) and not pk.is_exempt(proc, options())
+    finally:
+        server.kill()
+        server.wait()
+    monkeypatch.setattr(pk, "get_docker_container_stats", lambda: {"abc": {"name": "db", "memory_usage_bytes": 1}})
+    args = options("--exempt", "db")
+    pk.DockerContainers.clear()
+    pk.monitor_docker_containers(args, pk.DynamicParams.from_args(args), pk.SystemInfo(32, 8, "x"))
+    assert "abc" not in pk.DockerContainers
+
+
 def test_count_descendants() -> None:
     assert pk.count_descendants({1: 0, 2: 1, 3: 2, 4: 2, 5: 4}) == {1: 4, 2: 3, 4: 1}
     assert pk.count_descendants({7: 8, 8: 7})[7] == 1  # a loop from reused PIDs must end

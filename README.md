@@ -191,7 +191,7 @@ usage: process_killer.py [-h] [--version]
 - `--cpu-kill-time SECONDS`: How long after that it is killed if the Mac is still busy (default: 180)
 - `--cpu-high PERCENT`: CPU usage of the whole Mac that counts as busy (default: 85)
 - `--zombies COUNT`: Zombies from which their parent is killed (default: 50)
-- `--exempt NAME`: Never touch processes with this name, can be repeated
+- `--exempt NAME`: Never touch processes with this program or script name, or the container with this name. Can be repeated. For a Node server use the script (`--exempt server.js`): `--exempt node` protects every Node process
 - `--no-cpu-guard`, `--no-stray-guard`: Turn these parts off
 - `--dry-run`: Only log what would be done
 

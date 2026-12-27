@@ -4,7 +4,7 @@ title: Keep the Mac responsive - CPU hogs, strays, zombies, AI models
 column: dev
 status: tasked
 created: 2026-12-27T19:40:22+0100
-updated: 2026-12-27T20:00:45+0100
+updated: 2026-12-27T20:07:54+0100
 current-owner: main-agent@process-killer
 created-by: main-agent@process-killer
 task-type: feature
@@ -51,6 +51,7 @@ The README describes the behaviour. Decisions behind it:
 - Own cost below 2 percent of one core. Result: 0.8 percent.
 - 2026-12-27, after the review: the kill time counts only while the Mac is busy, because a job slowed down earlier would have died about 30 s after another program filled the CPU. Claude sessions, tmux, PM2 and nohup jobs are slowed down at most. 23 of 23 removed protections turn a test red.
 - 2026-12-27, second review: slow mode spreads to children in other process groups, so every process that got it is tracked and restored, by the flag PROC_FLAG_EXT_DARWINBG. All listings ask psutil for the same fields, because it shares one info per process: memory pressure would have stopped the monitor. The CPU time of finished children counts for their parent, else a build of short jobs shows 2 percent. Unreadable sessions and silent lsof spare the process. 36 of 36 removed protections turn a test red. The figure of 23 above counted one of them twice.
+- 2026-12-27, third review: a slowed parent that ended before its child was seen left the child slow. Such children are now adopted in the same cycle. 38 of 38 removed protections turn a test red. Own cost measured again: 0.37 percent of a core for both guards, 722 processes, not as root. Check of the measurement: a one-core load reads 100, a build of short jobs 97, the Notes indexer 185 to 196 with top at 190. The one-hour dry run must name the Notes indexer with default settings, both planted strays, and nothing planted to be kept.
 
 ## Not verified
 Run as root, app in front and launchd jobs as root, a real AI model under load, relief of a really overloaded Mac.

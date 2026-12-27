@@ -62,6 +62,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import ctypes
+import functools
 import importlib.metadata
 import json
 import math
@@ -644,7 +645,7 @@ def pressure_relief(args: argparse.Namespace, slope_limit_bps: float) -> None:  
             if not proc.is_running():  # exited, or its PID was reused (see monitor())
                 ProcessTable.pop(proc.pid, None)
                 continue
-            if proc.pid in protected_pids or proc.pid in models or is_exempt(proc.info["name"], args):
+            if proc.pid in protected_pids or proc.pid in models or is_exempt(proc, args):
                 continue
             if hasattr(args, "iterm_only") and args.iterm_only and not is_descendant_of_iterm(proc):
                 continue
@@ -674,6 +675,8 @@ def pressure_relief(args: argparse.Namespace, slope_limit_bps: float) -> None:  
     if hasattr(args, "docker") and args.docker:
         container_stats = get_docker_container_stats()
         for container_id, stats in container_stats.items():
+            if stats["name"] in args.exempt:
+                continue
             trk = DockerContainers.get(container_id)
             if trk and trk.full:
                 slope_bps, _ = window_stats(trk.rss_hist)
@@ -781,20 +784,35 @@ def ai_model_pids(procs: Iterable[psutil.Process]) -> set[int]:
     return found
 
 
+@functools.cache
+def libproc() -> ctypes.CDLL:
+    return ctypes.CDLL("/usr/lib/libproc.dylib")
+
+
+@functools.cache
+def libc() -> ctypes.CDLL:
+    return ctypes.CDLL(None)
+
+
+@functools.cache
+def seconds_per_tick() -> float:
+    ratio = (ctypes.c_uint32 * 2)()
+    libc().mach_timebase_info(ratio)
+    return ratio[0] / ratio[1] / 1e9
+
+
 def finished_children_seconds(pid: int) -> float:
     """CPU time of the children that a process has collected. A build does nearly all its work in them."""
     usage = (ctypes.c_uint64 * 18)()  # struct rusage_info_v1: version 0, then the times of the children
-    if sys.platform != "darwin" or ctypes.CDLL("/usr/lib/libproc.dylib").proc_pid_rusage(pid, 1, ctypes.byref(usage)) != 0:
+    if sys.platform != "darwin" or libproc().proc_pid_rusage(pid, 1, ctypes.byref(usage)) != 0:
         return 0.0
-    ratio = (ctypes.c_uint32 * 2)()
-    ctypes.CDLL(None).mach_timebase_info(ratio)
-    return (usage[12] + usage[13]) * ratio[0] / ratio[1] / 1e9
+    return (usage[12] + usage[13]) * seconds_per_tick()
 
 
 def footprint(pid: int) -> int:
     """Memory a process is charged for, in bytes. RSS leaves out GPU memory, where MLX keeps its models."""
     usage = (ctypes.c_uint64 * 12)()  # struct rusage_info_v0: a 16 byte UUID, then ten counters
-    if sys.platform != "darwin" or ctypes.CDLL("/usr/lib/libproc.dylib").proc_pid_rusage(pid, 0, ctypes.byref(usage)) != 0:
+    if sys.platform != "darwin" or libproc().proc_pid_rusage(pid, 0, ctypes.byref(usage)) != 0:
         return 0
     return int(usage[9])
 
@@ -802,7 +820,7 @@ def footprint(pid: int) -> int:
 def is_slowed(pid: int) -> bool:
     """True when somebody else put this process in background mode, directly or through its parent."""
     record = (ctypes.c_uint32 * 34)()  # struct proc_bsdinfo, which starts with the flags
-    if sys.platform != "darwin" or ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidinfo(pid, 3, ctypes.c_uint64(0), record, 136) != 136:
+    if sys.platform != "darwin" or libproc().proc_pidinfo(pid, 3, ctypes.c_uint64(0), record, 136) != 136:
         return False
     return bool(record[0] & 0x10000)  # PROC_FLAG_EXT_DARWINBG
 
@@ -812,10 +830,9 @@ def ignores_hangup(pid: int) -> bool:
     if sys.platform != "darwin":
         return False
     mib, record, size = (ctypes.c_int * 4)(1, 14, 1, pid), ctypes.create_string_buffer(1024), ctypes.c_size_t(1024)  # KERN_PROC_PID
-    if ctypes.CDLL(None).sysctl(mib, 4, record, ctypes.byref(size), None, 0) != 0 or size.value < 236:
-        return False
-    same_layout = int.from_bytes(record.raw[40:44], sys.byteorder) == pid  # struct kinfo_proc: p_pid, then p_sigignore at 232
-    return same_layout and bool(record.raw[232] & 1)
+    if libc().sysctl(mib, 4, record, ctypes.byref(size), None, 0) != 0 or size.value < 236 or int.from_bytes(record.raw[40:44], sys.byteorder) != pid:
+        return True  # cannot tell, so spare it
+    return bool(record.raw[232] & 1)  # struct kinfo_proc: p_pid at 40, p_sigignore at 232
 
 
 def front_app_pid() -> int | None:
@@ -831,8 +848,16 @@ def front_app_pid() -> int | None:
     return int(match.group(1)) if match else None
 
 
-def is_exempt(name: str, args: argparse.Namespace) -> bool:
-    return name in WHITELIST or name in args.exempt
+def is_exempt(proc: psutil.Process, args: argparse.Namespace) -> bool:
+    """Whitelisted, or named with --exempt: by its program, or by the script or module that it runs."""
+    if proc.name() in WHITELIST or proc.name() in args.exempt:
+        return True
+    if not args.exempt:
+        return False
+    try:
+        return not set(args.exempt).isdisjoint(program_names(proc)[0])
+    except (psutil.Error, OSError):
+        return False
 
 
 def is_claude(proc: psutil.Process) -> bool:
@@ -913,6 +938,7 @@ class CpuGuard:
         self.calm_since: float | None = None
         self.wait_until = 0.0
         self.touched: dict[ProcKey, int] = {}  # processes in slow mode because of this guard, and their group
+        self.not_ours: set[ProcKey] = set()  # orphans that are slow for another reason, or not slow
         self.slow_since = 0.0
         self.state_file = LOG_FILE.with_suffix(".slowed.json")
         self.restore_after_crash()
@@ -1020,7 +1046,7 @@ class CpuGuard:
             with contextlib.suppress(psutil.Error):
                 if proc.pid == front:
                     return []
-                if proc.pid in protected or is_exempt(proc.name(), self.args):
+                if proc.pid in protected or is_exempt(proc, self.args):
                     continue
                 if self.args.iterm_only and not is_descendant_of_iterm(proc):
                     continue
@@ -1067,8 +1093,6 @@ class CpuGuard:
         self.full_speed(mine)
         for key in mine:
             del self.touched[key]
-        if not self.touched:
-            self.full_speed(self.lost_children(self.slow_since))
         log(f"Back to full speed: group {pgid}, {why}")
         self.save_state()
 
@@ -1105,6 +1129,13 @@ class CpuGuard:
                 found[key] = owners[proc.pid] = pgid
         alive = {(proc.pid, proc.info["create_time"]) for proc in procs}
         gone = self.touched.keys() - alive
+        # A parent that ended before its child was seen. Look now: when the last known process is
+        # gone, nothing else remembers that something is still slow.
+        new = [proc for proc in procs if (proc.pid, proc.info["create_time"]) not in self.touched.keys() | found.keys() | self.not_ours]
+        owner = next((self.touched[key] for key in gone), next(iter(self.touched.values())))
+        lost = self.lost_children(new, self.slow_since)
+        found |= dict.fromkeys(lost, owner)
+        self.not_ours = (self.not_ours | {(proc.pid, proc.info["create_time"]) for proc in new if proc.info["ppid"] == 1} - set(lost)) & alive
         for key in gone:
             del self.touched[key]
         self.touched |= found
@@ -1119,10 +1150,10 @@ class CpuGuard:
                     os.setpriority(PRIO_DARWIN_PROCESS, pid, 0)
 
     @staticmethod
-    def lost_children(since: float) -> list[ProcKey]:
-        """Slow processes without a parent, started after `since`: their parent ended before it was seen."""
+    def lost_children(procs: Iterable[psutil.Process], since: float) -> list[ProcKey]:
+        """Slow processes without a parent, started after `since`: their parent ended before they were seen."""
         lost: dict[ProcKey, int] = {}
-        for proc in psutil.process_iter(LISTED):
+        for proc in procs:
             if proc.info["ppid"] == 1 and (proc.info["create_time"] or 0.0) >= since and is_slowed(proc.pid):
                 with contextlib.suppress(psutil.Error):
                     lost[proc.pid, proc.info["create_time"]] = proc.uids().real
@@ -1150,7 +1181,7 @@ class CpuGuard:
             log(f"Cannot read what was slowed down before the crash: {e}")
         else:
             self.full_speed(touched)
-            self.full_speed(self.lost_children(since))
+            self.full_speed(self.lost_children(psutil.process_iter(LISTED), since))
         with contextlib.suppress(OSError):
             self.state_file.unlink(missing_ok=True)
 
@@ -1159,7 +1190,6 @@ class CpuGuard:
             return
         self.follow_children(list(psutil.process_iter(LISTED)))
         self.full_speed(self.touched)
-        self.full_speed(self.lost_children(self.slow_since))
         self.touched.clear()
         self.save_state()
         log("Back to full speed: everything, the tool is stopping")
@@ -1251,7 +1281,7 @@ class StrayGuard:
     def is_in_use(self, tree: list[psutil.Process], protected: set[int]) -> bool:
         """A server, an AI model, a protected process or a live Claude session keeps the whole tree."""
         for proc in tree:
-            if proc.pid in protected or is_exempt(proc.name(), self.args) or is_claude(proc) or is_keeper(proc) or ignores_hangup(proc.pid):
+            if proc.pid in protected or is_exempt(proc, self.args) or is_claude(proc) or is_keeper(proc) or ignores_hangup(proc.pid):
                 return True
             if any(conn.status == psutil.CONN_LISTEN for conn in proc.net_connections(kind="inet")):
                 return True
@@ -1308,7 +1338,7 @@ class StrayGuard:
                     log(f"{count} zombie(s) left by PID {pid} ({parent.name()}) for {ZOMBIE_SEC // 60} minutes")
                 if self.args.iterm_only and not is_descendant_of_iterm(parent):
                     continue
-                if count < self.args.zombies or pid in protected or is_exempt(parent.name(), self.args) or is_claude(parent) or SYSTEM_PATHS.match(parent.exe()):
+                if count < self.args.zombies or pid in protected or is_exempt(parent, self.args) or is_claude(parent) or SYSTEM_PATHS.match(parent.exe()):
                     continue
                 if key not in self.asked:
                     self.asked[key] = now
@@ -1384,7 +1414,7 @@ def monitor_loop(args: argparse.Namespace, sys_info: SystemInfo, dyn_params: Dyn
                 if proc.pid in protected_pids:
                     continue
                 name = proc.info["name"] or ""
-                if is_exempt(name, args):
+                if is_exempt(proc, args):
                     continue
                 if hasattr(args, "iterm_only") and args.iterm_only and not is_descendant_of_iterm(proc):
                     continue
@@ -1469,6 +1499,9 @@ def monitor_docker_containers(args: argparse.Namespace, dyn_params: DynamicParam
     for container_id, stats in container_stats.items():
         memory_bytes = stats["memory_usage_bytes"]
         container_name = stats["name"]
+
+        if container_name in args.exempt:
+            continue
 
         # Track container memory
         trk = DockerContainers[container_id]
@@ -1821,7 +1854,7 @@ EXAMPLES:
     p.add_argument("--cpu-kill-time", type=int, default=180, help="Seconds after slowing it down until a hog is killed, if the Mac is still busy, or in hunting mode. (default: 180)")
     p.add_argument("--cpu-high", type=int, default=85, help="CPU usage of the whole Mac, in percent, from which it counts as busy. (default: 85)")
     p.add_argument("--zombies", type=int, default=50, help="Number of zombies from which the parent that left them is killed. (default: 50)")
-    p.add_argument("--exempt", action="append", default=[], metavar="NAME", help="Never touch processes with this name. Can be repeated. AI model runtimes are recognised by themselves.")
+    p.add_argument("--exempt", action="append", default=[], metavar="NAME", help="Never touch processes with this program or script name, or the container with this name. Can be repeated. AI model runtimes are recognised by themselves.")
     p.add_argument("--no-cpu-guard", action="store_true", help="Do not slow down or kill CPU hogs")
     p.add_argument("--no-stray-guard", action="store_true", help="Do not kill stray processes and parents of zombies")
     p.add_argument("--dry-run", action="store_true", help="Only write to the log what would be done. Nothing is killed or slowed down")
