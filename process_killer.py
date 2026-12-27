@@ -938,6 +938,8 @@ class CpuGuard:
         self.calm_since: float | None = None
         self.wait_until = 0.0
         self.touched: dict[ProcKey, int] = {}  # processes in slow mode because of this guard, and their group
+        self.ending: set[ProcKey] = set()  # touched processes that were missing in the last listing
+        self.is_unsure = False  # launchd did not answer, so a slow process may be left somewhere
         self.not_ours: set[ProcKey] = set()  # orphans that are slow for another reason, or not slow
         self.slow_since = 0.0
         self.state_file = LOG_FILE.with_suffix(".slowed.json")
@@ -1004,15 +1006,16 @@ class CpuGuard:
         left = [key for key, owner in self.touched.items() if owner not in self.groups or self.groups[owner].slowed_at is None]
         if left:
             self.full_speed(left)
-            for key in left:
-                del self.touched[key]
+            self.drop(left)
             self.save_state()
         is_busy = self.busy_since is not None and now - self.busy_since >= BUSY_SEC
         for pgid, group in self.groups.items():
             if group.slowed_at is None:
                 continue
             calm_for = now - self.calm_since if self.calm_since is not None else 0.0
-            if group.hot_since is None:
+            # A slowed program gets little CPU on a busy Mac, however much it wants. So low usage says
+            # that it has calmed down only when the Mac is not busy, or when it hardly runs at all.
+            if group.hot_since is None and (self.busy_since is None or group.usage < self.args.cpu * 0.1):
                 self.restore(pgid, group, "it has calmed down")
             elif not group.is_lone and calm_for >= CALM_SEC * group.backoff:
                 self.restore(pgid, group, "the Mac is calm")
@@ -1091,8 +1094,7 @@ class CpuGuard:
         self.follow_children(list(psutil.process_iter(LISTED)))
         mine = [key for key, owner in self.touched.items() if owner == pgid]
         self.full_speed(mine)
-        for key in mine:
-            del self.touched[key]
+        self.drop(mine)
         log(f"Back to full speed: group {pgid}, {why}")
         self.save_state()
 
@@ -1134,13 +1136,23 @@ class CpuGuard:
         new = [proc for proc in procs if (proc.pid, proc.info["create_time"]) not in self.touched.keys() | found.keys() | self.not_ours]
         owner = next((self.touched[key] for key in gone), next(iter(self.touched.values())))
         lost = self.lost_children(new, self.slow_since)
-        found |= dict.fromkeys(lost, owner)
-        self.not_ours = (self.not_ours | {(proc.pid, proc.info["create_time"]) for proc in new if proc.info["ppid"] == 1} - set(lost)) & alive
-        for key in gone:
-            del self.touched[key]
+        self.is_unsure = lost is None
+        if lost is not None:
+            found |= dict.fromkeys(lost, owner)
+            self.not_ours = (self.not_ours | {(proc.pid, proc.info["create_time"]) for proc in new if proc.info["ppid"] == 1} - set(lost)) & alive
+            # Forget an ended process only when it was gone in the last cycle too: a program that ends
+            # while the processes are being listed is missing in the list, and so is the job it left.
+            for key in gone & self.ending:
+                del self.touched[key]
+        self.ending = gone & self.touched.keys()
         self.touched |= found
         if found or gone:
             self.save_state()
+
+    def drop(self, keys: Iterable[ProcKey]) -> None:
+        for key in keys:
+            if key not in self.ending:  # follow_children() forgets those
+                del self.touched[key]
 
     @staticmethod
     def full_speed(keys: Iterable[ProcKey]) -> None:
@@ -1150,8 +1162,11 @@ class CpuGuard:
                     os.setpriority(PRIO_DARWIN_PROCESS, pid, 0)
 
     @staticmethod
-    def lost_children(procs: Iterable[psutil.Process], since: float) -> list[ProcKey]:
-        """Slow processes without a parent, started after `since`: their parent ended before they were seen."""
+    def lost_children(procs: Iterable[psutil.Process], since: float) -> list[ProcKey] | None:
+        """Slow processes without a parent, started after `since`: their parent ended before they were seen.
+
+        None when launchd does not answer, as on a Mac that is full: then it has to be asked again.
+        """
         lost: dict[ProcKey, int] = {}
         for proc in procs:
             if proc.info["ppid"] == 1 and (proc.info["create_time"] or 0.0) >= since and is_slowed(proc.pid):
@@ -1160,7 +1175,9 @@ class CpuGuard:
         if not lost:
             return []
         jobs, known = launchd_jobs(set(lost.values()))  # launchd runs some of its jobs slowly on purpose
-        return [key for key, uid in lost.items() if uid in known and key[0] not in jobs]
+        if set(lost.values()) - known:
+            return None
+        return [key for key in lost if key[0] not in jobs]
 
     def save_state(self) -> None:
         """Remember what is slowed, so that a crash of this tool does not leave it slow for good."""
@@ -1181,15 +1198,23 @@ class CpuGuard:
             log(f"Cannot read what was slowed down before the crash: {e}")
         else:
             self.full_speed(touched)
-            self.full_speed(self.lost_children(psutil.process_iter(LISTED), since))
+            lost = self.lost_children(psutil.process_iter(LISTED), since)
+            if lost is None:
+                log("launchd did not answer: a process may still be slow since the crash")
+                return  # with the state file in place, for the next start
+            self.full_speed(lost)
         with contextlib.suppress(OSError):
             self.state_file.unlink(missing_ok=True)
 
     def close(self) -> None:
         if not self.touched:
             return
-        self.follow_children(list(psutil.process_iter(LISTED)))
+        for _ in range(2):  # twice, for what ends while the processes are being listed
+            self.follow_children(list(psutil.process_iter(LISTED)))
         self.full_speed(self.touched)
+        if self.is_unsure:
+            log("launchd did not answer: a process may still be slow. The next start looks for it")
+            return  # with the state file in place
         self.touched.clear()
         self.save_state()
         log("Back to full speed: everything, the tool is stopping")
@@ -1205,7 +1230,8 @@ def launchd_jobs(uids: set[int]) -> tuple[set[int], set[int]]:
             return ""
 
     pids = {int(line.split("\t")[0]) for line in ask("list").splitlines() if line.split("\t")[0].isdigit()}
-    known = set()
+    # The jobs of root have no domain of their own: for root, the list above holds them.
+    known = {0} if pids and os.geteuid() == 0 else set()
     for uid in uids:
         jobs = {int(pid) for domain in ("gui", "user") for pid in re.findall(r"^\s+([1-9]\d*)\s+\S+\s+\S+\s*$", ask("print", f"{domain}/{uid}"), re.M)}
         if jobs:

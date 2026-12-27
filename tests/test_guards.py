@@ -276,7 +276,7 @@ def test_hog_that_is_slowed_but_never_killed(why: str, spawn: Any, monkeypatch: 
         monkeypatch.setattr(pk, "KEEPERS", {psutil.Process(pid).name()})
     if why == "system":
         monkeypatch.setattr(pk, "SYSTEM_PATHS", pk.re.compile("^/"))
-    _, calls = run_cpu_guard(options(), monkeypatch, pid, seconds=4)
+    _, calls = run_cpu_guard(options(), monkeypatch, pid, seconds=7)
     assert (pid, pk.PRIO_DARWIN_BG) in calls and psutil.pid_exists(pid) and "Killed" not in log_text()
 
 
@@ -302,11 +302,12 @@ def test_full_speed_returns_when_the_mac_is_calm_and_waits_longer_each_time(simu
     assert (first, second) == (60.0, 120.0)
 
 
-def test_hog_that_calms_down_gets_its_speed_back(simulate: Any) -> None:
+@pytest.mark.parametrize(("busy", "usage", "restored"), [(True, 40, False), (True, 2, True), (False, 40, True)])
+def test_slowed_hog_counts_as_calm_only_when_that_is_sure(busy: bool, usage: float, restored: bool, simulate: Any) -> None:
     simulation = simulate()
     simulation.run(120, busy=True)
-    simulation.group.hot_since = None
-    assert simulation.run(130, busy=True)[-1] == ("restore", 125.0)
+    simulation.group.hot_since, simulation.group.usage = None, usage
+    assert (("restore", 125.0) in simulation.run(130, busy=busy)) is restored
 
 
 def test_speed_is_given_back_on_exit_and_after_a_crash(spawn: Any, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -360,6 +361,85 @@ def test_child_in_another_group_gets_its_speed_back_too(end: str, spawn: Any, mo
         assert "died" in end or not pk.is_slowed(parent.pid)
     finally:
         child.kill()
+
+
+def test_job_of_a_program_that_ends_during_the_listing_is_found(orphan: Any, spawn: Any) -> None:
+    ended, guard = spawn(SLEEP), pk.CpuGuard(options())
+    guard.slow_since = time.time() - 1
+    guard.touched[pk.key_of(psutil.Process(ended.pid))] = ended.pid
+    guard.save_state()
+    ended.kill()
+    ended.wait()
+    child = orphan()
+    os.setpriority(pk.PRIO_DARWIN_PROCESS, child.pid, pk.PRIO_DARWIN_BG)
+    guard.cycle([], set(), 5.0)  # neither of the two is in this list
+    assert guard.state_file.exists()
+    guard.cycle(snapshot(child.pid), set(), 10.0)
+    assert not pk.is_slowed(child.pid)
+    guard.cycle(snapshot(child.pid), set(), 15.0)
+    assert guard.touched == {} and not guard.state_file.exists()
+
+
+@pytest.mark.parametrize("end", ["next-cycle", "restore", "exit", "crash"])
+def test_lost_child_is_not_forgotten_while_launchd_does_not_answer(end: str, orphan: Any, spawn: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    ended, guard = spawn(SLEEP), pk.CpuGuard(options())
+    guard.slow_since = time.time() - 1
+    guard.touched[pk.key_of(psutil.Process(ended.pid))] = ended.pid
+    guard.save_state()
+    ended.kill()
+    ended.wait()
+    child = orphan()
+    os.setpriority(pk.PRIO_DARWIN_PROCESS, child.pid, pk.PRIO_DARWIN_BG)
+    monkeypatch.setattr(pk, "launchd_jobs", lambda uids: (set(), set()))
+    if end == "restore":
+        guard.groups[ended.pid] = pk.CpuGroup(slowed_at=1.0)
+        guard.restore(ended.pid, guard.groups[ended.pid], "test")
+    elif end == "exit":
+        guard.close()
+    elif end == "crash":
+        pk.CpuGuard(options())
+    guard.cycle(snapshot(child.pid), set(), 5.0) if end in ("next-cycle", "restore") else None
+    assert pk.is_slowed(child.pid) and guard.state_file.exists()
+    monkeypatch.setattr(pk, "launchd_jobs", lambda uids: (set(), set(uids)))
+    guard.cycle(snapshot(child.pid), set(), 10.0) if end in ("next-cycle", "restore") else pk.CpuGuard(options())
+    assert not pk.is_slowed(child.pid) and not guard.state_file.exists()
+
+
+def test_real_loop_slows_a_hog_and_frees_the_job_it_left_behind(spawn: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """The whole monitor. The hog starts a job in a group of its own once it is slow, then exits."""
+    go, pid_file = tmp_path / "go", tmp_path / "pid"
+    hog = spawn(f"import os, subprocess, sys\nprint('ready', flush=True)\nwhile not os.path.exists({str(go)!r}): sum(range(20000))\nkid = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True)\nopen({str(pid_file)!r}, 'w').write(str(kid.pid))")
+    real, sleep, started = psutil.process_iter, time.sleep, time.monotonic()
+
+    def job() -> int:
+        return int(pid_file.read_text() or 0) if pid_file.exists() else 0
+
+    monkeypatch.setattr(pk.psutil, "process_iter", lambda attrs=None: (p for p in real(attrs) if p.pid in (hog.pid, job())))
+    monkeypatch.setattr(pk, "pressure_relief", lambda *a: None)
+    monkeypatch.setattr(pk, "SMOOTH_SEC", 0.2)
+    monkeypatch.setattr(pk, "LONE_FACTOR", 1)
+    seen: list[bool] = []
+
+    def tick(_seconds: float) -> None:
+        sleep(0.3)
+        if pk.is_slowed(hog.pid) and not go.exists():
+            go.touch()
+        if job() and not seen:
+            seen.append(pk.is_slowed(job()))
+        if hog.poll() is not None and job() and not pk.is_slowed(job()) or time.monotonic() - started > 25:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(pk.time, "sleep", tick)
+    args = options("--no-stray-guard", "--cpu", "50")
+    args.cpu_time = 1
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            pk.monitor(args)
+        assert seen == [True], "the job has inherited the slow mode"
+        assert hog.poll() is not None and not pk.is_slowed(job()) and not list(tmp_path.glob("*.slowed.json"))
+    finally:
+        if job():
+            os.kill(job(), signal.SIGKILL)
 
 
 def test_slow_job_of_launchd_is_not_taken_for_a_lost_child(orphan: Any, spawn: Any, monkeypatch: pytest.MonkeyPatch) -> None:
