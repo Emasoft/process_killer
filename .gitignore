@@ -1,0 +1,120 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# C extensions
+*.so
+
+# Distribution / packaging
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# PyInstaller
+*.manifest
+*.spec
+
+# Installer logs
+pip-log.txt
+pip-delete-this-directory.txt
+
+# Unit test / coverage reports
+htmlcov/
+.tox/
+.nox/
+.coverage
+.coverage.*
+.cache
+nosetests.xml
+coverage.xml
+*.cover
+*.py,cover
+.hypothesis/
+.pytest_cache/
+cover/
+
+# Virtual environments
+.env
+.venv
+env/
+venv/
+ENV/
+env.bak/
+venv.bak/
+
+# IDEs
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# mypy
+.mypy_cache/
+.dmypy.json
+dmypy.json
+
+# Pyre type checker
+.pyre/
+
+# pytype static type analyzer
+.pytype/
+
+# Ruff
+.ruff_cache/
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Process Killer specific
+memory_leak_killer.log
+*.log.old
+*.log.backup
+
+# Security
+.trufflehog_cache/
+.secrets/
+
+# uv
+.uv/
+
+# Project specific
+CLAUDE.md
+
+# Scratch and private folders: every *_dev folder stays out of git.
+# The folder of the same name without _dev (reports/, design/, ...) is tracked.
+*_dev/
+
+# Local state of the janitor plugin
+.janitor/
+
+# Claude Code logs
+logs/
+# >>> ai-maestro-janitor: credential ignore rules (TRDD-V4DQJ1NV) >>>
+.env.*
+id_rsa*
+*.pem
+*.key
+# <<< ai-maestro-janitor: credential ignore rules (TRDD-V4DQJ1NV) <<<
+/.trashcan/*
+!/.trashcan/.gitkeep
+!/.trashcan/README.txt
