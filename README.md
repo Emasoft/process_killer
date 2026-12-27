@@ -114,7 +114,7 @@ sudo uv run python process_killer.py --hunting-mode
 3. **Verify Installation**:
    ```bash
    uv run python process_killer.py --version
-   # Output: Process Killer v1.0.0
+   # Output: Process Killer v1.1.1
    ```
 
 ### System Requirements
@@ -275,7 +275,8 @@ sudo process-killer --uninstall-daemon
 ```
 
 The daemon:
-- Runs with default protection mode settings
+- Runs in protection mode, unless you add other options to `--install-daemon`
+- Uses the Docker engine selected by your `DOCKER_*` variables, if you pass them through sudo: `sudo --preserve-env=DOCKER_HOST process-killer --docker --install-daemon`
 - Logs to `~/memory_leak_killer.log`
 - Starts automatically at boot
 - Can be controlled via `launchctl`
@@ -355,15 +356,7 @@ sudo process-killer --iterm-only --hunting-mode
 
 ## Versioning
 
-This project uses [Semantic Versioning](https://semver.org/) with automatic version bumping based on conventional commit messages:
-
-- **MAJOR** version (X.0.0): Breaking changes
-  - Commits with `BREAKING CHANGE:`, `breaking:`, `break:`, or `BREAKING:` prefix
-- **MINOR** version (0.X.0): New features (backwards compatible)
-  - Commits with `feat:` prefix
-- **PATCH** version (0.0.X): Bug fixes and minor changes
-  - Commits with `fix:`, `perf:`, `refactor:`, `style:`, `docs:`, `test:`, `build:`, `ci:`, or `chore:` prefix
-
+This project uses [Semantic Versioning](https://semver.org/). The version is set by hand in the pull request of a release, see [CONTRIBUTING.md](CONTRIBUTING.md#release-process).
 ### Commit Message Format
 
 Use conventional commits format:
@@ -378,7 +371,7 @@ Use conventional commits format:
 Examples:
 - `feat: add memory threshold configuration`
 - `fix: correct Docker container detection`
-- `breaking: change CLI argument structure`
+- `feat!: change CLI argument structure`
 
 ## Contributing
 
@@ -386,7 +379,7 @@ We welcome contributions! Please see [CONTRIBUTING.md](CONTRIBUTING.md) for guid
 
 Key points:
 - Fork and create feature branches
-- Use conventional commit messages for automatic versioning
+- Use conventional commit messages
 - Run pre-commit hooks
 - Add tests for new features
 - Update documentation

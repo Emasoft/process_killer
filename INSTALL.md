@@ -4,7 +4,7 @@
 
 ### System Requirements
 - macOS 10.15 (Catalina) or later
-- Python 3.8 or later
+- Python 3.10 or later
 - Administrator (sudo) access for killing processes
 - Docker CLI (optional, only if using `--docker` flag)
 
@@ -81,7 +81,7 @@ sudo ./process_killer.py
 ```
 
 ### Python version issues
-Ensure you're using Python 3.8 or later:
+Ensure you're using Python 3.10 or later:
 ```bash
 python3 --version
 ```

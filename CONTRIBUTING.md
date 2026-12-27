@@ -112,13 +112,12 @@ Before submitting, ensure:
 ### Python Style
 
 - Follow PEP 8
-- Use Black for formatting (automatic via pre-commit)
-- Use Ruff for linting (automatic via pre-commit)
+- Use Ruff for formatting and linting (automatic via pre-commit)
 - Type hints are required for all functions
 
 ### Commit Messages
 
-**IMPORTANT**: This project uses conventional commits for automatic semantic versioning.
+**IMPORTANT**: This project uses conventional commits.
 
 Follow conventional commits format:
 
@@ -130,23 +129,15 @@ type(scope): description
 [optional footer]
 ```
 
-Types and their version impact:
-- `BREAKING CHANGE:`, `breaking:`, `break:`, `BREAKING:` → Major version bump (X.0.0)
-- `feat:` → Minor version bump (0.X.0)
-- `fix:` → Patch version bump (0.0.X)
-- `perf:` → Patch version bump
-- `refactor:` → Patch version bump
-- `style:` → Patch version bump
-- `docs:` → Patch version bump
-- `test:` → Patch version bump
-- `build:` → Patch version bump
-- `ci:` → Patch version bump
-- `chore:` → Patch version bump
+Types and the version they call for:
+- `!` after the type, as in `feat!:` → Major (X.0.0)
+- `feat:` → Minor (0.X.0)
+- `fix:`, `perf:`, `refactor:`, `style:`, `docs:`, `test:`, `build:`, `ci:`, `chore:` → Patch (0.0.X)
 
 Examples:
 ```bash
 # Breaking change (1.0.0 → 2.0.0)
-git commit -m "breaking: remove deprecated --legacy flag"
+git commit -m "feat!: remove deprecated --legacy flag"
 
 # New feature (1.0.0 → 1.1.0)
 git commit -m "feat: add support for Linux memory monitoring"
@@ -158,12 +149,7 @@ git commit -m "fix: correct memory calculation on M1 Macs"
 git commit -m "feat(docker): add container memory limit detection"
 ```
 
-The CI/CD pipeline will automatically:
-1. Validate your commit message format
-2. Bump the version number accordingly
-3. Update CHANGELOG.md
-4. Create a new git tag
-5. Create a GitHub release
+The `commit-msg` hook checks the format. Nothing is released automatically, see [Release Process](#release-process).
 
 ### Documentation
 
@@ -214,11 +200,12 @@ while True:
 
 ## Release Process
 
-1. **Version bump** in `_version.py`
-2. **Update CHANGELOG.md**
-3. **Create git tag** (`git tag -a v1.0.1 -m "Release v1.0.1"`)
-4. **Push tag** (`git push origin v1.0.1`)
-5. **GitHub Actions** will handle the rest
+1. **Set the version** in the pull request: `uv run cz bump --files-only --increment PATCH` (or `MINOR`, `MAJOR`), then `uv lock`
+2. **Write the entry** for the version in CHANGELOG.md
+3. **Merge** the pull request
+4. **Push an annotated tag** on the merged commit: `git tag -a v1.2.3 -m "v1.2.3"`, then `git push origin v1.2.3`
+5. **GitHub Actions** tests and builds the package, then creates a draft release
+6. **Publish** the draft release on GitHub
 
 ## Getting Help
 
