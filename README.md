@@ -253,10 +253,13 @@ What keeps the CPU full for a long time makes the Mac unresponsive, even when no
 | The Mac then stays that busy for another `--cpu-kill-time` seconds, and the group still uses that much | It is killed |
 | The Mac is not that busy | It is slowed down after five times `--cpu-time`, and killed only in hunting mode |
 
-Full speed comes back when the group no longer wants the CPU, when it is the app in front, when the Mac has been calm for a minute, and when the tool stops. While the Mac is overloaded, a slowed program can come almost to a halt. A Claude Code session is therefore released as soon as it uses little CPU.
+Full speed comes back when the group no longer wants the CPU, when it is the app in front, when the Mac has been calm for a minute, and when the tool stops.
+
+While the Mac is overloaded, a slowed program can come almost to a halt. That is the purpose for a hog, but a program that needs only a little by now stands still as well, and the two look the same. So each gets a try at full speed after `--cpu-kill-time` seconds. A program that has to be slowed down again waits twice as long for the next one. A Claude Code session is released as soon as it uses little CPU.
 
 - Never touched by this part: the app in front, whitelisted and `--exempt` names, AI models, and the tool with its parents.
 - Slowed down, but not killed: programs of macOS, Claude Code sessions, tmux, PM2, and jobs started with `nohup`.
+- Not recognised as part of the app in front: helpers that macOS runs as programs of their own, such as the tabs of Safari. They can be slowed down.
 - Everything else can be killed, servers included. Protect a server with `--exempt`.
 
 These protections are about the CPU. For a memory leak, or when the RAM is full, only whitelisted and `--exempt` names, AI models, and the tool with its parents are spared.

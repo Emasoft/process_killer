@@ -1036,7 +1036,10 @@ class CpuGuard:
         for pgid, group in self.groups.items():
             if group.slowed_at is None:
                 continue
-            calm_for = now - self.calm_since if self.calm_since is not None else 0.0
+            is_calm = not group.is_lone and self.calm_since is not None and now - self.calm_since >= CALM_SEC * group.backoff
+            # Whether a program that gets no CPU is still a hog, or needs only a little by now, shows
+            # only at full speed. So it gets a try after a while.
+            is_starved = group.hot_since is None and now - group.slowed_at >= self.args.cpu_kill_time * group.backoff
             if any(proc.pid == front for proc in group.rates):
                 self.restore(pgid, group, "it is the app in front now")
                 group.hot_since = now
@@ -1045,8 +1048,8 @@ class CpuGuard:
             # stand still, and somebody is waiting for its answer.
             elif group.hot_since is None and (group.wanted < self.args.cpu * 0.7 or is_session(group)):
                 self.restore(pgid, group, "it has calmed down")
-            elif not group.is_lone and calm_for >= CALM_SEC * group.backoff:
-                self.restore(pgid, group, "the Mac is calm")
+            elif is_calm or is_starved:
+                self.restore(pgid, group, "the Mac is calm" if is_calm else "to see whether it still needs that much")
                 # Each time it has to be slowed again, it stays slow twice as long: otherwise a
                 # build would swing between full speed and slow until it ends.
                 group.backoff = min(group.backoff * 2, 32)
@@ -1119,8 +1122,8 @@ class CpuGuard:
         group.slowed_at = None
         if self.args.dry_run:
             return
-        self.release({pgid})
-        log(f"Back to full speed: group {pgid}, {why}")
+        is_done = self.release({pgid})
+        log(f"Back to full speed: group {pgid}, {why}{'' if is_done else '. A child of it may still be slow'}")
 
     def kill(self, pgid: int, group: CpuGroup, protected: set[int], now: float) -> None:
         doomed = []
@@ -1173,11 +1176,12 @@ class CpuGuard:
         if found or gone:
             self.save_state()
 
-    def release(self, owners: set[int] | None) -> None:
+    def release(self, owners: set[int] | None) -> bool:
         """Give these groups, or everything, their full speed back, and forget them.
 
         Speed comes first and the search for children second. The other way round, a child that is
-        started between the two would inherit the slow mode and never be found.
+        started between the two would inherit the slow mode and never be found. False when a child
+        may still be slow: then nothing is forgotten, and cycle() or the next start tries again.
         """
         for _ in range(10):  # until a search finds nothing new: normally the first, or the second
             known = set(self.touched)
@@ -1186,13 +1190,14 @@ class CpuGuard:
             if self.touched.keys() <= known and (self.is_unsure or not self.ending):
                 break
         else:
-            return  # the last ones found are still slow: cycle() or the next start comes back to them
+            return False
         if self.is_unsure:
-            return  # keep everything until launchd has answered: cycle() comes back to it
+            return False
         for key, owner in list(self.touched.items()):
             if owners is None or owner in owners:
                 del self.touched[key]
         self.save_state()
+        return True
 
     @staticmethod
     def full_speed(keys: Iterable[ProcKey]) -> None:
@@ -1249,13 +1254,10 @@ class CpuGuard:
     def close(self) -> None:
         if not self.touched:
             return
-        self.release(None)
-        if self.is_unsure:
-            log("launchd did not answer: a process may still be slow. The next start looks for it")
-            return  # with the state file in place
-        self.touched.clear()
-        self.save_state()
-        log("Back to full speed: everything, the tool is stopping")
+        if self.release(None):
+            log("Back to full speed: everything, the tool is stopping")
+        else:  # the state file is still there
+            log("A process may still be slow, because not all could be found. The next start looks for it")
 
 
 def launchd_jobs(uids: set[int]) -> tuple[set[int], set[int]]:

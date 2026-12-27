@@ -4,7 +4,7 @@ title: Keep the Mac responsive - CPU hogs, strays, zombies, AI models
 column: dev
 status: tasked
 created: 2026-12-27T19:40:22+0100
-updated: 2026-12-27T20:07:54+0100
+updated: 2026-12-27T21:46:41+0100
 current-owner: main-agent@process-killer
 created-by: main-agent@process-killer
 task-type: feature
@@ -52,6 +52,9 @@ The README describes the behaviour. Decisions behind it:
 - 2026-12-27, after the review: the kill time counts only while the Mac is busy, because a job slowed down earlier would have died about 30 s after another program filled the CPU. Claude sessions, tmux, PM2 and nohup jobs are slowed down at most. 23 of 23 removed protections turn a test red.
 - 2026-12-27, second review: slow mode spreads to children in other process groups, so every process that got it is tracked and restored, by the flag PROC_FLAG_EXT_DARWINBG. All listings ask psutil for the same fields, because it shares one info per process: memory pressure would have stopped the monitor. The CPU time of finished children counts for their parent, else a build of short jobs shows 2 percent. Unreadable sessions and silent lsof spare the process. 36 of 36 removed protections turn a test red. The figure of 23 above counted one of them twice.
 - 2026-12-27, third review: a slowed parent that ended before its child was seen left the child slow. Such children are now adopted in the same cycle. 38 of 38 removed protections turn a test red. Own cost measured again: 0.37 percent of a core for both guards, 722 processes, not as root. Check of the measurement: a one-core load reads 100, a build of short jobs 97, the Notes indexer 185 to 196 with top at 190. The one-hour dry run must name the Notes indexer with default settings, both planted strays, and nothing planted to be kept.
+- 2026-12-27, dry run of 60 minutes at a load of 100 with default settings: both planted strays named, planted server and live session spared, no wrong target. Eight different groups would have been slowed, none killed. Own cost 2.1 percent of a core with 1000 processes: above the limit of 2, so not met. A fifth of it was one needless question per process, now removed; to be measured again.
+- 2026-12-27, found under that load: a slowed hog gets 0.2 to 1 percent of a core, and the guard took that for calm. Two signals were compared on hogs, light and idle programs, slowed or not. ri_runnable_time is updated late for a starved process (38, 145, 57 percent for the same hog). pti_numrunning read 1 in 25 of 25 samples for hogs, and 0.00 to 0.04 on average for the others at full speed, for 2 microseconds a call: taken. A light program that is slowed reads 1 as well, because it starves; therefore the app in front and Claude sessions are released early.
+- 2026-12-27, next dry run, limits set before it starts: no wrong target in 60 minutes, both planted strays named, own cost below 2 percent of one core.
 
 ## Not verified
 Run as root, app in front and launchd jobs as root, a real AI model under load, relief of a really overloaded Mac.

@@ -363,6 +363,14 @@ def test_when_a_slowed_program_gets_its_speed_back_on_a_busy_mac(why: str, resto
     assert (("restore", 125.0) in simulation.run(130, busy=True)) is restored
 
 
+def test_starving_program_is_tried_at_full_speed_and_waits_longer_each_time(simulate: Any) -> None:
+    simulation = simulate()
+    for until in (120, 420, 900):
+        simulation.run(until, busy=True)
+        simulation.group.hot_since = None  # slowed down, so it hardly gets any CPU
+    assert simulation.events == [("slow", 120.0), ("restore", 300.0), ("slow", 420.0), ("restore", 780.0), ("slow", 900.0)]
+
+
 def test_what_a_slowed_program_wants_is_measured(spawn: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     hog, sleeper = spawn(SPIN), spawn(SLEEP)
     until = time.monotonic() + 30
@@ -549,6 +557,16 @@ def test_real_loop_slows_a_hog_and_frees_the_job_it_left_behind(spawn: Any, monk
     finally:
         if job():
             os.kill(job(), signal.SIGKILL)
+
+
+@pytest.mark.parametrize("end", ["restore", "exit"])
+def test_nothing_is_forgotten_when_the_search_for_children_never_settles(end: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    guard = pk.CpuGuard(options())
+    guard.touched = {(10**6, 0.0): 1}  # no such process
+    monkeypatch.setattr(guard, "follow_children", lambda procs: guard.touched.update({(10**6 + len(guard.touched), 0.0): 1}))
+    guard.save_state()
+    guard.restore(1, pk.CpuGroup(slowed_at=0.0), "test") if end == "restore" else guard.close()
+    assert len(guard.touched) == 11 and guard.state_file.exists() and "may still be slow" in log_text()
 
 
 def test_slow_job_of_launchd_is_not_taken_for_a_lost_child(orphan: Any, spawn: Any, monkeypatch: pytest.MonkeyPatch) -> None:
