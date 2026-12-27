@@ -107,37 +107,45 @@ def is_alive(proc: psutil.Process) -> bool:
 
 
 # ── CPU: measuring, with a real hog ──────────────────────────────────────────
-def run_cpu_guard(args: argparse.Namespace, monkeypatch: pytest.MonkeyPatch, *pids: int, seconds: float, only_slow: bool = False, protected: set[int] | None = None) -> tuple[pk.CpuGuard, list[tuple[int, int]], list[int]]:
+def run_cpu_guard(args: argparse.Namespace, monkeypatch: pytest.MonkeyPatch, *pids: int, seconds: float, only_slow: bool = False, protected: set[int] | None = None) -> tuple[pk.CpuGuard, list[tuple[int, int]], list[str]]:
     """Run the guard on a Mac that claims to be busy, with short waiting times and a low limit.
 
     The low limit is for a Mac that really is busy: there a slowed hog gets 0.5% of a core. The run
-    ends when the guard has decided whether to kill, or has slowed something down (`only_slow`), at
-    the latest after `seconds`. Returns the guard, the calls of setpriority and the groups judged.
+    ends when the guard has spared the process or has come to killing it, or has slowed it down
+    (`only_slow`), at the latest after `seconds`. Returns the guard, the calls of setpriority, and
+    whether the time to "slow" and to "kill" has come.
     """
     calls: list[tuple[int, int]] = []
-    judged: list[int] = []
-    setpriority, kill, started = os.setpriority, pk.CpuGuard.kill, time.monotonic()
+    decided: list[str] = []
+    setpriority, kill, slow, started = os.setpriority, pk.CpuGuard.kill, pk.CpuGuard.slow, time.monotonic()
 
     def seen_setpriority(which: int, pid: int, value: int) -> None:
         calls.append((pid, value))
         setpriority(which, pid, value)
 
-    def seen_kill(self: pk.CpuGuard, pgid: int, *rest: Any) -> None:
-        kill(self, pgid, *rest)
-        judged.append(pgid)
+    def seen_kill(self: pk.CpuGuard, *rest: Any) -> bool:
+        decided.append("kill")
+        return kill(self, *rest)
+
+    def seen_slow(self: pk.CpuGuard, *rest: Any, **named: Any) -> None:
+        slow(self, *rest, **named)
+        decided.append("slow")
 
     monkeypatch.setattr(pk.os, "setpriority", seen_setpriority)
     monkeypatch.setattr(pk.CpuGuard, "kill", seen_kill)
+    monkeypatch.setattr(pk.CpuGuard, "slow", seen_slow)
     monkeypatch.setattr(pk.psutil, "cpu_times", lambda: _times(100 * (time.monotonic() - started), 0.0))
     monkeypatch.setattr(pk, "SMOOTH_SEC", 2)
     monkeypatch.setattr(pk, "BUSY_SEC", 0.2)
     args.cpu, args.cpu_time, args.cpu_kill_time = 0.1, 1, 1
     guard = pk.CpuGuard(args)
-    guard.load = 100.0
-    while time.monotonic() - started < seconds and not judged and not (only_slow and calls):
+    is_over = False
+    while time.monotonic() - started < seconds and not is_over:
         guard.cycle(snapshot(*pids), protected or set(), time.monotonic())
+        is_spared = "slow" in decided and not calls and not args.dry_run
+        is_over = "kill" in decided or is_spared or (only_slow and bool(calls))
         time.sleep(0.2)
-    return guard, calls, judged
+    return guard, calls, decided
 
 
 class _Times(tuple[float, float]):
@@ -237,7 +245,9 @@ def test_hog_that_must_not_be_touched(why: str, spawn: Any, monkeypatch: pytest.
     elif why == "ai-file":
         model = tmp_path / "some-model.gguf"
         model.write_bytes(bytes(mmap.PAGESIZE))
-        hog = spawn(f"import mmap\nf = open({str(model)!r}, 'rb')\nm = mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ)\nf.close()\nm[0]\n" + SPIN)
+        # Through libc, because the mmap module keeps the file open, and then it is found as an open file.
+        hog = spawn(f"import ctypes, os\nlibc = ctypes.CDLL(None)\nlibc.mmap.restype = ctypes.c_void_p\nfile = os.open({str(model)!r}, os.O_RDONLY)\nassert libc.mmap(None, ctypes.c_size_t({mmap.PAGESIZE}), 1, 2, file, ctypes.c_longlong(0)) != ctypes.c_void_p(-1).value\nos.close(file)\n" + SPIN)
+        assert not any(file.path.endswith(".gguf") for file in psutil.Process(hog.pid).open_files())
     else:
         hog = spawn(code)
     if why == "exempt":
@@ -248,7 +258,8 @@ def test_hog_that_must_not_be_touched(why: str, spawn: Any, monkeypatch: pytest.
         monkeypatch.setattr(pk, "front_app_pid", lambda: hog.pid)
     if why == "dry-run":
         args = options("--dry-run")
-    _, calls, _ = run_cpu_guard(args, monkeypatch, hog.pid, seconds=60 if why == "dry-run" else 3, protected=protected)
+    _, calls, decided = run_cpu_guard(args, monkeypatch, hog.pid, seconds=3 if why == "idle" else 60, protected=protected)
+    assert ("slow" in decided) is (why != "idle"), "the time to slow it down has come"
     survived = hog.poll() is None
     hog.kill()
     hog.wait()
@@ -321,8 +332,8 @@ def test_hog_that_is_slowed_but_never_killed(why: str, spawn: Any, monkeypatch: 
         monkeypatch.setattr(pk, "KEEPERS", {psutil.Process(pid).name()})
     if why == "system":
         monkeypatch.setattr(pk, "SYSTEM_PATHS", pk.re.compile("^/"))
-    _, calls, judged = run_cpu_guard(options(), monkeypatch, pid, seconds=60)
-    assert judged, "the time to kill it has come"
+    _, calls, decided = run_cpu_guard(options(), monkeypatch, pid, seconds=60)
+    assert "kill" in decided, "the time to kill it has come"
     assert (pid, pk.PRIO_DARWIN_BG) in calls and psutil.pid_exists(pid) and "Killed" not in log_text()
 
 
