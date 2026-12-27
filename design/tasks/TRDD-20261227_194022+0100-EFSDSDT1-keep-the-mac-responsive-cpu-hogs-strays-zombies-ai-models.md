@@ -1,0 +1,58 @@
+---
+trdd-id: EFSDSDT1
+title: Keep the Mac responsive - CPU hogs, strays, zombies, AI models
+column: dev
+status: tasked
+created: 2026-12-27T19:40:22+0100
+updated: 2026-12-27T19:40:22+0100
+current-owner: main-agent@process-killer
+created-by: main-agent@process-killer
+task-type: feature
+min-approval-requirement: none
+assignee: main-agent@process-killer
+mandate: true
+mandated-by: none
+approved: true
+approval-judge: main-agent@process-killer
+approval-datetime: 2026-12-27T19:40:22+0100
+---
+
+# Keep the Mac responsive - CPU hogs, strays, zombies, AI models
+
+OWNER 2026-12-27 (verbatim): "i want you to improve the process-killer by preventing the system to become unresponsive for prolonged time. so not only killing processes that are leaking too much memory to the point of filling all the ram, but also those that are making the cpu cores running at 100% or above (multiple cores at 100%), or worse, of course only if for a prolonged time (like 2 minutes, but it depends..). also it must kill all zombie processes still ocfupying memory or node processes still running as stray processes. check this two skills/mods source codes and copy from them, only on a scale of the whole system, not only limited to an instance of claude: /node-close and /rest-in-pid"
+
+OWNER 2026-12-27 (verbatim): "the loading of ai models is a special case and must be detected. being it via llama.cpp, mlx-serve, mlx-vml, vmlx, diffusion.cpp, mplx, lmstudio, llm-ext, etc. just detect them all"
+
+## Measured, macOS 27.2, 14 cores
+- setpriority(PRIO_DARWIN_PROCESS, pid, PRIO_DARWIN_BG) made a running process 3 to 6 times slower and was fully reversible. Children started afterwards inherit it, children that already run do not.
+- A zombie holds no memory, ignores SIGKILL, and goes away only when its parent collects it or ends.
+- One psutil.cpu_percent(interval=1) read 95 percent at a real 22. The difference of the cpu_times counters matches top.
+- node-close (Node or a node_modules tool, parent gone) would match a live AgentLensPro server. rest-in-pid (the session in CLAUDE_PID ended) would do so once that session ends. Both therefore got the rule that a listening process is kept.
+- MLX with 1024 MB allocated: 32 MB RSS, 1120 MB footprint.
+- psutil children() per process made pressure relief take 4 s for 730 processes.
+- nohup shows in kinfo_proc p_sigignore, except for Node, which resets it.
+
+## Design
+The README describes the behaviour. Decisions behind it:
+- Judge process groups, because a build is many short processes.
+- Slow first, kill later: ends no build that only needs time, and answers the owner's 'it depends'.
+- Back-off: each new slowing of the same group lasts twice as long, else a build swings between fast and slow.
+- What cannot be read is not judged: unknown launchd user, denied environment, lsof timeout all spare the process.
+- Deviation from the order: fewer than 50 zombies per parent are only logged, because they hold no memory and only their parent could be killed.
+
+## Variants not taken
+- The two mods as they are: they work inside Claude Code only.
+- Kill at two minutes without slowing: ends every long build.
+- nice: does not move a process to the efficiency cores.
+
+## Quality limits, set before the build
+- Planted hog, group hog, Node stray, Claude leftover and zombie parent are found. Planted servers, nohup job, AI stand-ins, exempt, protected and front processes are spared. Result: met, tests/test_guards.py; 17 of 17 removed protections turn a test red.
+- Dry run on a real Mac without a wrong target.
+- Own cost below 2 percent of one core. Result: 0.8 percent.
+
+## Not verified
+Run as root, app in front and launchd jobs as root, a real AI model under load, relief of a really overloaded Mac.
+
+## Approval log
+
+- 2026-12-27T19:40:22+0100 — MANDATE issued by main-agent@process-killer (min-approval-requirement: none). Pre-approved: issuer authority >= required approver. No approval request was sent.

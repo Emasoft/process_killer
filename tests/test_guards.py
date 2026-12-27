@@ -1,0 +1,451 @@
+"""Tests for the CPU, stray and zombie guards.
+
+The guards are shown only processes started here, so nothing else can be slowed down or killed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import mmap
+import os
+import signal
+import subprocess
+import sys
+import time
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import psutil
+import pytest
+
+import process_killer as pk
+
+ATTRS = ["pid", "ppid", "name", "status", "memory_info", "create_time", "cpu_times"]
+READY = "print('ready', flush=True)\n"
+SPIN = READY + "while True: pass"
+SLEEP = READY + "import time\ntime.sleep(60)"
+UID = os.getuid()
+
+pytestmark = pytest.mark.skipif(UID == 0, reason="must not run as root")
+
+
+@pytest.fixture(autouse=True)
+def isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(pk, "LOG_FILE", tmp_path / "log.txt")
+    monkeypatch.setattr(pk, "notify", lambda title, message: None)
+    monkeypatch.setattr(pk, "front_app_pid", lambda: None)
+    monkeypatch.setattr(pk, "launchd_jobs", lambda uids: (set(), set(uids)))
+    monkeypatch.setattr(pk.SystemInfo, "optimize_params", lambda self, args: None)
+    pk.AiModels.clear()
+
+
+@pytest.fixture
+def spawn() -> Iterator[Callable[..., subprocess.Popen[str]]]:
+    children: list[subprocess.Popen[str]] = []
+
+    def start(code: str, *argv: str, **kwargs: Any) -> subprocess.Popen[str]:
+        child = subprocess.Popen([sys.executable, "-c", code, *argv], stdout=subprocess.PIPE, text=True, start_new_session=True, **kwargs)
+        assert child.stdout and child.stdout.readline().strip() == "ready"
+        children.append(child)
+        return child
+
+    yield start
+    for child in children:
+        child.kill()
+        child.wait()
+
+
+@pytest.fixture
+def orphan() -> Iterator[Callable[..., psutil.Process]]:
+    """Starts a process whose parent has exited, as a finished command leaves it behind."""
+    left: list[psutil.Process] = []
+
+    def start(code: str = SLEEP, name: str = "", prefix: tuple[str, ...] = (), **env: str) -> psutil.Process:
+        argv = [*prefix, name or sys.executable, "-c", code] if not prefix else [*prefix, sys.executable, "-c", code]
+        launcher = f"import subprocess\np = subprocess.Popen({argv!r}, executable={None if prefix else sys.executable!r}, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)\np.stdout.readline()\nprint(p.pid)"
+        clean = {key: value for key, value in os.environ.items() if not key.startswith("CLAUDE")}
+        if name:
+            clean["PYTHONHOME"] = sys.base_prefix  # Python cannot find its library under a foreign name
+        done = subprocess.run([sys.executable, "-c", launcher], capture_output=True, text=True, check=True, env=clean | env)
+        proc = psutil.Process(int(done.stdout))
+        left.append(proc)
+        assert proc.ppid() == 1
+        return proc
+
+    yield start
+    for proc in left:
+        for one in [*proc.children(recursive=True), proc] if proc.is_running() else []:
+            one.kill()
+
+
+def options(*argv: str) -> argparse.Namespace:
+    return pk.build_parser().parse_args(argv)
+
+
+def snapshot(*pids: int) -> list[psutil.Process]:
+    return [proc for proc in psutil.process_iter(ATTRS) if proc.pid in pids]
+
+
+def log_text() -> str:
+    return pk.LOG_FILE.read_text(encoding="utf-8") if pk.LOG_FILE.exists() else ""
+
+
+def is_alive(proc: psutil.Process) -> bool:
+    return proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE
+
+
+# ── CPU: measuring, with a real hog ──────────────────────────────────────────
+def run_cpu_guard(args: argparse.Namespace, monkeypatch: pytest.MonkeyPatch, *pids: int, seconds: float = 3.0, protected: set[int] | None = None, busy: bool = True) -> tuple[pk.CpuGuard, list[tuple[int, int]]]:
+    """Run the guard for a few real seconds, on a Mac that claims to be busy, with short waiting times."""
+    calls: list[tuple[int, int]] = []
+    real, started = os.setpriority, time.monotonic()
+    monkeypatch.setattr(pk.os, "setpriority", lambda which, pid, value: (calls.append((pid, value)), real(which, pid, value))[1])
+    monkeypatch.setattr(pk.psutil, "cpu_times", lambda: _times(100 * (time.monotonic() - started), 0.0 if busy else 100 * (time.monotonic() - started)))
+    monkeypatch.setattr(pk, "SMOOTH_SEC", 0.2)
+    monkeypatch.setattr(pk, "BUSY_SEC", 0.2)
+    args.cpu_time, args.cpu_kill_time = 1, 1 if args.cpu_kill_time == 180 else args.cpu_kill_time
+    guard = pk.CpuGuard(args)
+    while time.monotonic() - started < seconds and all(psutil.pid_exists(pid) for pid in pids):
+        guard.cycle(snapshot(*pids), protected or set(), time.monotonic())
+        time.sleep(0.2)
+    return guard, calls
+
+
+class _Times(tuple[float, float]):
+    @property
+    def idle(self) -> float:
+        return self[1]
+
+
+def _times(busy: float, idle: float) -> Any:
+    return _Times((busy, idle))
+
+
+def test_real_hog_is_slowed_then_killed(spawn: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    hog = spawn(SPIN)
+    _, calls = run_cpu_guard(options(), monkeypatch, hog.pid, seconds=15)
+    assert calls[0] == (hog.pid, pk.PRIO_DARWIN_BG)
+    assert "Slowed down" in log_text() and f"Killed PID {hog.pid}" in log_text() and "reason=cpu" in log_text()
+    assert log_text().index("Slowed down") < log_text().index("Killed")
+
+
+def test_group_of_small_processes_counts_as_one_hog(spawn: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Three processes that each stay below the limit, as in a build, but not together."""
+    nap = "import time\n" + "while True:\n    end = time.time() + 0.05\n    while time.time() < end: pass\n    time.sleep(0.05)"
+    boss = spawn(f"import subprocess, sys\nkids = [subprocess.Popen([sys.executable, '-c', {nap!r}]) for _ in range(3)]\nprint('ready', flush=True)\nkids[0].wait()")
+    pids = [boss.pid, *(kid.pid for kid in psutil.Process(boss.pid).children())]
+    _, calls = run_cpu_guard(options("--cpu-kill-time", "999"), monkeypatch, *pids, seconds=3)
+    assert {pid for pid, value in calls if value == pk.PRIO_DARWIN_BG} == set(pids)
+    for pid in pids:
+        os.kill(pid, signal.SIGKILL)
+
+
+@pytest.mark.parametrize("why", ["idle", "exempt", "protected", "front", "ai-name", "ai-file", "dry-run"])
+def test_hog_that_must_not_be_touched(why: str, spawn: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    code, args, protected = SPIN, options(), set()
+    if why == "idle":
+        code = SLEEP
+    if why == "ai-name":
+        script = tmp_path / "mlx_lm.server"
+        script.write_text(SPIN)
+        hog = subprocess.Popen([sys.executable, str(script)], stdout=subprocess.DEVNULL, start_new_session=True)
+    elif why == "ai-file":
+        model = tmp_path / "some-model.gguf"
+        model.write_bytes(bytes(mmap.PAGESIZE))
+        hog = spawn(f"import mmap\nf = open({str(model)!r}, 'rb')\nm = mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ)\nf.close()\nm[0]\n" + SPIN)
+    else:
+        hog = spawn(code)
+    if why == "exempt":
+        args = options("--exempt", psutil.Process(hog.pid).name())
+    if why == "protected":
+        protected = {hog.pid}
+    if why == "front":
+        monkeypatch.setattr(pk, "front_app_pid", lambda: hog.pid)
+    if why == "dry-run":
+        args = options("--dry-run")
+    _, calls = run_cpu_guard(args, monkeypatch, hog.pid, seconds=3.5, protected=protected)
+    survived = hog.poll() is None
+    hog.kill()
+    hog.wait()
+    assert survived and calls == []
+    assert ("[DRY RUN] Would slow down" in log_text() and "[DRY RUN] Would kill" in log_text()) if why == "dry-run" else log_text() == ""
+
+
+# ── CPU: deciding, with simulated time ───────────────────────────────────────
+class Simulation:
+    def __init__(self, args: argparse.Namespace, proc: psutil.Process, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.guard, self.events, self.now = pk.CpuGuard(args), [], 0.0
+        self.group = pk.CpuGroup(usage=100, hot_since=0.0, rates={proc: 100.0})
+        self.guard.groups = {proc.pid: self.group}
+        self.guard.cores = 10
+        monkeypatch.setattr(self.guard, "measure", lambda procs, now: None)
+        monkeypatch.setattr(self.guard, "targets", lambda group, protected: [proc])
+        monkeypatch.setattr(self.guard, "full_speed", lambda groups: self.events.append(("restore", self.now)))
+        monkeypatch.setattr(pk.os, "setpriority", lambda *a: self.events.append(("slow", self.now)))
+        monkeypatch.setattr(pk, "end_processes", lambda procs, reason, args: self.events.append(("kill", self.now)))
+        monkeypatch.setattr(pk, "SYSTEM_PATHS", pk.re.compile("^$"))
+
+    def run(self, until: float, busy: bool) -> list[tuple[str, float]]:
+        self.guard.busy_since = self.now if busy else None
+        self.guard.calm_since = None if busy else self.now
+        while self.now < until:
+            self.now += 5
+            self.guard.cycle([], set(), self.now)
+        return self.events
+
+
+@pytest.fixture
+def simulate(spawn: Any, monkeypatch: pytest.MonkeyPatch) -> Callable[..., Simulation]:
+    child = spawn(SLEEP)
+    proc = snapshot(child.pid)[0]
+    return lambda *argv: Simulation(options(*argv), proc, monkeypatch)
+
+
+def test_busy_mac_slows_after_two_minutes_and_kills_three_minutes_later(simulate: Any) -> None:
+    assert simulate().run(330, busy=True)[:2] == [("slow", 120.0), ("kill", 300.0)]
+
+
+def test_hog_on_half_the_cores_gets_half_the_time(simulate: Any) -> None:
+    simulation = simulate()
+    simulation.group.usage = 600
+    assert simulation.run(100, busy=True) == [("slow", 60.0)]
+
+
+def test_mac_that_is_not_busy_only_slows_after_ten_minutes(simulate: Any) -> None:
+    assert simulate().run(3600, busy=False) == [("slow", 600.0)]
+
+
+def test_hunting_mode_kills_a_hog_even_when_the_mac_is_not_busy(simulate: Any) -> None:
+    assert simulate("--hunting-mode").run(800, busy=False)[:2] == [("slow", 600.0), ("kill", 780.0)]
+
+
+def test_full_speed_returns_when_the_mac_is_calm_and_waits_longer_each_time(simulate: Any) -> None:
+    simulation = simulate("--cpu-kill-time", "99999")
+    simulation.run(120, busy=True)
+    simulation.run(300, busy=False)
+    simulation.run(500, busy=True)
+    events = simulation.run(900, busy=False)
+    assert [name for name, _ in events] == ["slow", "restore", "slow", "restore"]
+    first, second = events[1][1] - 120, events[3][1] - 500
+    assert (first, second) == (60.0, 120.0)
+
+
+def test_hog_that_calms_down_gets_its_speed_back(simulate: Any) -> None:
+    simulation = simulate()
+    simulation.run(120, busy=True)
+    simulation.group.hot_since = None
+    assert simulation.run(130, busy=True)[-1] == ("restore", 125.0)
+
+
+def test_speed_is_given_back_on_exit_and_after_a_crash(spawn: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    hog = spawn(SPIN)
+    guard, calls = run_cpu_guard(options("--cpu-kill-time", "999"), monkeypatch, hog.pid, seconds=2)
+    assert guard.state_file.exists() and calls[-1] == (hog.pid, pk.PRIO_DARWIN_BG)
+    pk.CpuGuard(options())  # a new start after a crash
+    assert calls[-1] == (hog.pid, 0) and not guard.state_file.exists()
+    guard.save_state()
+    calls.clear()
+    guard.close()
+    assert calls == [(hog.pid, 0)] and not guard.state_file.exists()
+
+
+# ── AI models ────────────────────────────────────────────────────────────────
+@pytest.mark.parametrize(
+    "name",
+    ["llama-server", "llama-cli", "mlx_lm.server", "mlx-serve", "mlx_vlm.server", "vmlx", "vMLX", "mplx", "omlx", "ollama", "LM Studio", "lms", "sd-server", "stable-diffusion", "diffusion-cli", "whisper-cli", "vllm", "koboldcpp", "llm-ext", "mlx-decision"],
+)
+def test_ai_runtimes_are_known_by_name(name: str) -> None:
+    assert pk.AI_NAME.search(name) or pk.AI_PATH.search(name)
+
+
+@pytest.mark.parametrize("name", ["node", "python3.12", "Finder", "clang", "rustc", "sdef", "claude", "ffmpeg", "exocortex", "Google Chrome Helper"])
+def test_other_programs_are_not_taken_for_ai_runtimes(name: str) -> None:
+    assert not pk.AI_NAME.search(name)
+
+
+def test_editing_a_file_about_mlx_is_not_running_a_model(spawn: Any) -> None:
+    child = spawn("# llama.gguf\n" + SLEEP, "mlx_notes.txt")
+    assert pk.ai_model_pids([psutil.Process(child.pid)]) == set()
+
+
+def test_loading_a_model_is_not_a_leak(spawn: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    child, killed = spawn(SLEEP), []
+    real = psutil.process_iter
+    monkeypatch.setattr(pk.psutil, "process_iter", lambda attrs=None: (p for p in real(attrs) if p.pid == child.pid))
+    monkeypatch.setattr(pk, "is_leaking", lambda *a, **k: True)
+    monkeypatch.setattr(pk, "is_critical_threat", lambda *a: True)
+    monkeypatch.setattr(pk, "pressure_relief", lambda *a: None)
+    monkeypatch.setattr(pk, "kill_process", lambda *a, **k: killed.append(1))
+    monkeypatch.setattr(pk.time, "sleep", lambda s: (_ for _ in ()).throw(KeyboardInterrupt))
+    for models, expected in (({child.pid}, []), (set(), [1])):
+        monkeypatch.setattr(pk, "ai_model_pids", lambda procs, models=models: models)
+        pk.ProcessTable.clear()
+        with pytest.raises(KeyboardInterrupt):
+            pk.monitor(options("--grace", "0", "--conf", "1", "--no-cpu-guard", "--no-stray-guard"))
+        assert killed == expected
+    assert "runs an AI model" in log_text()
+
+
+@pytest.mark.parametrize(("percent", "model_gb", "relief"), [(92.0, 30, False), (92.0, 0, True), (98.0, 30, True)])
+def test_memory_of_a_model_does_not_start_pressure_relief(percent: float, model_gb: int, relief: bool, spawn: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    model, other, killed = spawn(SLEEP), spawn(SLEEP), []
+    real = psutil.process_iter
+    monkeypatch.setattr(pk.psutil, "process_iter", lambda attrs=None: (p for p in real(attrs) if p.pid in (model.pid, other.pid)))
+    monkeypatch.setattr(pk.psutil, "virtual_memory", lambda: SimpleNamespace(percent=percent, total=64 * 1024**3))
+    monkeypatch.setattr(pk, "footprint", lambda pid: model_gb * 1024**3 if pid == model.pid else 0)
+    monkeypatch.setattr(pk, "ai_model_pids", lambda procs: {proc.pid for proc in procs if proc.pid == model.pid})
+    monkeypatch.setattr(pk, "kill_process", lambda proc, *a: killed.append(proc.pid))
+    pk.pressure_relief(options(), 0.0)
+    assert (other.pid in killed) is relief
+    assert (model.pid in killed) is (percent >= pk.RAM_CRITICAL_PCT or model_gb == 0)
+
+
+def test_footprint_and_nohup_are_readable(spawn: Any) -> None:
+    assert pk.footprint(os.getpid()) > 1024**2
+    plain = spawn(SLEEP)
+    assert not pk.ignores_hangup(plain.pid)
+
+
+# ── strays ───────────────────────────────────────────────────────────────────
+def check(guard: pk.StrayGuard, now: float, *procs: psutil.Process, protected: set[int] | None = None) -> None:
+    guard.cycle(snapshot(*(proc.pid for proc in procs)), protected or set(), now)
+
+
+def dead_pid() -> str:
+    child = subprocess.Popen(["/usr/bin/true"])
+    child.wait()
+    return str(child.pid)
+
+
+NODE_TOOL = "/x/node_modules/esbuild/bin/esbuild"
+
+
+def test_node_stray_is_killed_with_its_children_after_ten_minutes(orphan: Any) -> None:
+    stray = orphan("import subprocess\np = subprocess.Popen(['/bin/sleep', '60'])\n" + SLEEP, NODE_TOOL)
+    child = stray.children()[0]
+    guard = pk.StrayGuard(options())
+    check(guard, 0, stray)
+    check(guard, 595, stray)
+    assert is_alive(stray)
+    check(guard, 630, stray)
+    assert not is_alive(stray) and not is_alive(child)
+    assert "reason=node-stray" in log_text()
+
+
+def test_leftover_of_an_ended_claude_session_is_killed_after_two_minutes(orphan: Any) -> None:
+    ended, running = orphan(CLAUDE_PID=dead_pid()), orphan(CLAUDE_PID=str(os.getpid()))
+    guard = pk.StrayGuard(options())
+    check(guard, 0, ended, running)
+    check(guard, 90, ended, running)
+    assert is_alive(ended)
+    check(guard, 125, ended, running)
+    assert not is_alive(ended) and is_alive(running)
+    assert "reason=claude-leftover" in log_text()
+
+
+def test_session_register_decides_when_only_the_session_id_is_known(spawn: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    proc, env = psutil.Process(spawn(SLEEP).pid), {"CLAUDE_CODE_SESSION_ID": "abc"}
+    monkeypatch.setattr(pk.pwd, "getpwuid", lambda uid: SimpleNamespace(pw_dir=str(tmp_path)))
+    folder = tmp_path / ".claude" / "sessions"
+    folder.mkdir(parents=True)
+    assert pk.session_is_running(env, proc) is True, "without a register nothing can be said"
+    (folder / "1.json").write_text("[1, 2")
+    (folder / f"{dead_pid()}.json").write_text("[1, 2]")
+    assert pk.session_is_running(env, proc) is False
+    (folder / f"{os.getpid()}.json").write_text('{"sessionId": "abc"}')
+    assert pk.session_is_running(env, proc) is True
+    assert pk.session_is_running({}, proc) is None
+
+
+SERVER = "import socket\ns = socket.socket()\ns.bind(('127.0.0.1', 0))\ns.listen()\n"
+
+
+@pytest.mark.parametrize("why", ["plain", "live-session", "server", "unix-server", "nohup", "job", "unknown-user", "protected", "exempt", "iterm-only", "dry-run"])
+def test_orphan_that_must_be_kept(why: str, orphan: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    gone, args, protected = {"CLAUDE_PID": dead_pid()}, options(), set()
+    if why == "plain":  # no parent, but nothing says that it was left behind
+        stray = orphan()
+    elif why == "live-session":
+        stray = orphan(SLEEP, NODE_TOOL, CLAUDE_PID=str(os.getpid()))
+    elif why == "server":
+        stray = orphan(SERVER + SLEEP, NODE_TOOL, **gone)
+    elif why == "unix-server":
+        path = f"/tmp/pk-test-{os.getpid()}.sock"
+        stray = orphan(f"import socket\ns = socket.socket(socket.AF_UNIX)\ns.bind({path!r})\ns.listen()\n" + SLEEP, NODE_TOOL, **gone)
+        os.unlink(path)
+    elif why == "nohup":
+        stray = orphan(prefix=("nohup",), **gone)
+    else:
+        stray = orphan(SLEEP, NODE_TOOL, **gone)
+    if why == "job":
+        monkeypatch.setattr(pk, "launchd_jobs", lambda uids: ({stray.pid}, set(uids)))
+    if why == "unknown-user":
+        monkeypatch.setattr(pk, "launchd_jobs", lambda uids: (set(), set()))
+    if why == "protected":
+        protected = {stray.pid}
+    if why in ("exempt", "iterm-only", "dry-run"):
+        args = options("--exempt", stray.name()) if why == "exempt" else options(f"--{why}")
+    guard = pk.StrayGuard(args)
+    for now in (0, 1000, 2000):
+        check(guard, now, stray, protected=protected)
+    assert is_alive(stray)
+    assert ("[DRY RUN] Would kill" in log_text()) if why == "dry-run" else log_text() == ""
+
+
+# ── zombies ──────────────────────────────────────────────────────────────────
+def zombie_parent(spawn: Any, count: int, extra: str = "") -> tuple[psutil.Process, list[int]]:
+    code = f"import subprocess, time\n{extra}kids = [subprocess.Popen(['/usr/bin/true']) for _ in range({count})]\ntime.sleep(1)\n" + READY + "while True: time.sleep(60)"
+    parent = psutil.Process(spawn(code).pid)
+    zombies = [child.pid for child in parent.children() if child.status() == psutil.STATUS_ZOMBIE]
+    assert len(zombies) == count
+    return parent, zombies
+
+
+def test_parent_that_piles_up_zombies_is_asked_then_killed(spawn: Any) -> None:
+    parent, zombies = zombie_parent(spawn, 3)
+    guard = pk.StrayGuard(options("--zombies", "3"))
+    for now in (0, 590, 625):
+        guard.cycle(snapshot(parent.pid, *zombies), set(), now)
+    assert is_alive(parent) and "3 zombie(s) left" in log_text()
+    guard.cycle(snapshot(parent.pid, *zombies), set(), 656)
+    assert is_alive(parent), "it gets a minute to answer"
+    guard.cycle(snapshot(parent.pid, *zombies), set(), 690)
+    assert not is_alive(parent) and "reason=zombies" in log_text()
+
+
+def test_parent_that_answers_the_signal_is_kept(spawn: Any) -> None:
+    parent, zombies = zombie_parent(spawn, 2, "import signal\nkids = []\n")
+    parent.kill()
+    collect = "import signal\ndef collect(*_):\n    [kid.poll() for kid in kids]\nsignal.signal(signal.SIGUSR1, collect)\n"
+    code = collect + "import subprocess, time\nkids = [subprocess.Popen(['/usr/bin/true']) for _ in range(2)]\ntime.sleep(1)\nsignal.signal(signal.SIGCHLD, collect)\n" + READY + "while True: time.sleep(60)"
+    parent = psutil.Process(spawn(code).pid)
+    zombies = [child.pid for child in parent.children()]
+    guard = pk.StrayGuard(options("--zombies", "2"))
+    for now in (0, 610):
+        guard.cycle(snapshot(parent.pid, *zombies), set(), now)
+    time.sleep(0.5)
+    assert parent.children() == []
+    guard.cycle(snapshot(parent.pid, *zombies), set(), 700)
+    assert is_alive(parent)
+
+
+def test_few_zombies_are_only_logged_once(spawn: Any) -> None:
+    parent, zombies = zombie_parent(spawn, 2)
+    guard = pk.StrayGuard(options())
+    for now in (0, 610, 700, 800):
+        guard.cycle(snapshot(parent.pid, *zombies), set(), now)
+    assert is_alive(parent) and log_text().count("zombie(s)") == 1
+
+
+# ── small parts ──────────────────────────────────────────────────────────────
+def test_count_descendants() -> None:
+    assert pk.count_descendants({1: 0, 2: 1, 3: 2, 4: 2, 5: 4}) == {1: 4, 2: 3, 4: 1}
+    assert pk.count_descendants({7: 8, 8: 7})[7] == 1  # a loop from reused PIDs must end
+
+
+def test_daemon_keeps_every_new_option() -> None:
+    args = options("--install-daemon", "--exempt", "HandBrakeCLI", "--exempt", "My App", "--cpu-time", "300", "--dry-run", "--no-stray-guard")
+    again = options(*pk.daemon_arguments(args))
+    assert (again.exempt, again.cpu_time, again.dry_run, again.no_stray_guard) == (["HandBrakeCLI", "My App"], 300, True, True)

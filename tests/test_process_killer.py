@@ -132,7 +132,7 @@ def test_monitor_finds_a_leak_but_never_touches_its_own_parents(spawn: Any, monk
     monkeypatch.setattr(pk, "kill_process", lambda proc, reason, **k: killed.append((proc.pid, reason)))
     trees: list[set[int]] = [{child.pid}, set()]
     monkeypatch.setattr(pk, "own_process_tree", lambda: trees.pop(0))
-    args = parse("--grace", "0", "--conf", "1")
+    args = parse("--grace", "0", "--conf", "1", "--no-cpu-guard", "--no-stray-guard")
     one_cycle(args, monkeypatch)
     assert killed == []
     one_cycle(args, monkeypatch)
@@ -142,7 +142,8 @@ def test_monitor_finds_a_leak_but_never_touches_its_own_parents(spawn: Any, monk
 def test_pressure_relief_spares_the_tool_and_its_parents(monkeypatch: pytest.MonkeyPatch) -> None:
     killed: list[int] = []
     monkeypatch.setattr(pk, "kill_process", lambda proc, *a: killed.append(proc.pid))
-    monkeypatch.setattr(pk.psutil, "virtual_memory", lambda: SimpleNamespace(percent=95.0))
+    monkeypatch.setattr(pk.psutil, "virtual_memory", lambda: SimpleNamespace(percent=95.0, total=64 * 1024**3))
+    monkeypatch.setattr(pk, "ai_model_pids", lambda procs: set())
     pk.pressure_relief(parse(), 0.0)
     own = pk.own_process_tree()
     assert {os.getpid(), os.getppid()} <= own
@@ -153,7 +154,7 @@ def test_reused_pid_and_exited_pid_lose_their_samples(spawn: Any, monkeypatch: p
     child = spawn()
     monkeypatch.setattr(pk, "pressure_relief", lambda *a: None)
     monkeypatch.setattr(pk, "kill_process", lambda *a, **k: None)
-    args = parse("--grace", "0")
+    args = parse("--grace", "0", "--no-cpu-guard", "--no-stray-guard")
     exited = 99_999_999
     pk.ProcessTable[exited].add(1)
     one_cycle(args, monkeypatch)

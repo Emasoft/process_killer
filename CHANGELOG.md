@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-27
+
+### Features
+
+- Slow down, then kill, processes that keep the CPU full for a long time
+- End stray Node processes, leftovers of ended Claude Code sessions, and parents that pile up zombies
+- Recognise AI models, and do not treat them as leaks, CPU hogs or strays
+- `--exempt` protects processes by name, `--dry-run` only logs what would be done
+- Restore everything that was slowed down when the tool stops, or at the next start after a crash
+
+### Bug Fixes
+
+- Memory pressure relief no longer spends seconds counting child processes before it acts
+- Run the daemon with the priority it needs on a Mac that is full
+
 ## [1.1.1] - 2026-12-27
 
 ### Security

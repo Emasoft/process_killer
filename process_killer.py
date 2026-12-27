@@ -61,17 +61,22 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
 import importlib.metadata
 import json
+import math
 import os
 import platform
 import plistlib
+import pwd
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -168,6 +173,12 @@ WHITELIST = {
     "com.docker.backend",
     "dockerd",
     "containerd",
+    # Slowing these down is felt at once
+    "coreaudiod",
+    "logd",
+    "runningboardd",
+    "backboardd",
+    "corebrightnessd",
 }
 
 
@@ -496,6 +507,9 @@ def parse_memory_string(mem_str: str) -> int:
 
 def kill_docker_container(container_id: str, container_name: str, reason: str, args: argparse.Namespace) -> None:
     """Kill a Docker container."""
+    if args.dry_run:
+        log(f"[DRY RUN] Would kill container {container_id} ({container_name}), reason={reason}")
+        return
     try:
         # First try to stop gracefully
         result = subprocess.run(["docker", "stop", "-t", "10", container_id], capture_output=True, text=True, check=False, timeout=15)
@@ -544,6 +558,10 @@ def kill_process(proc: psutil.Process, reason: str, slope_mb_min: float, args: a
     except (psutil.NoSuchProcess, psutil.AccessDenied):
         return
 
+    if args.dry_run:
+        log(f"[DRY RUN] Would kill PID {pid} ({name}), rss={rss_mb:.1f} MB, reason={reason}")
+        return
+
     try:
         # Try SIGTERM first, then SIGKILL if needed
         proc.terminate()
@@ -582,13 +600,36 @@ def kill_process(proc: psutil.Process, reason: str, slope_mb_min: float, args: a
 
 
 # ─────────────────────  Memory-pressure relief routine  ─────────────────────
+def count_descendants(parents: dict[int, int | None]) -> Counter[int]:
+    """How many processes run below each one, from a table of parents. Asking psutil per process takes seconds."""
+    counts: Counter[int] = Counter()
+    for pid in parents:
+        seen = {pid}
+        above = parents.get(pid)
+        while above and above not in seen:
+            counts[above] += 1
+            seen.add(above)
+            above = parents.get(above)
+    return counts
+
+
 def pressure_relief(args: argparse.Namespace, slope_limit_bps: float) -> None:  # noqa: ARG001
     vm = psutil.virtual_memory()
     if vm.percent < args.high:
         return
 
+    models: set[int] = set()
+    if vm.percent < RAM_CRITICAL_PCT:
+        # A loaded AI model is meant to fill the memory. Spare it, and do not kill everything else for it.
+        sizes = {proc: footprint(proc.pid) for proc in psutil.process_iter()}
+        models = ai_model_pids(proc for proc, size in sizes.items() if size >= BIG_PROCESS)
+        share = sum(size for proc, size in sizes.items() if proc.pid in models) / vm.total * 100
+        if vm.percent - share < args.high:
+            return
+
     print(f"[PRESSURE] RAM {vm.percent:.1f}% ≥ {args.high}%—relieving…")
     log(f"Pressure {vm.percent:.1f}%: starting relief")
+    descendants = count_descendants({proc.pid: proc.info["ppid"] for proc in psutil.process_iter(["ppid"])})
 
     now = time.time()
     protected_pids = own_process_tree()
@@ -599,7 +640,7 @@ def pressure_relief(args: argparse.Namespace, slope_limit_bps: float) -> None:  
             if not proc.is_running():  # exited, or its PID was reused (see monitor())
                 ProcessTable.pop(proc.pid, None)
                 continue
-            if proc.pid in protected_pids or proc.info["name"] in WHITELIST:
+            if proc.pid in protected_pids or proc.pid in models or is_exempt(proc.info["name"], args):
                 continue
             if hasattr(args, "iterm_only") and args.iterm_only and not is_descendant_of_iterm(proc):
                 continue
@@ -612,10 +653,7 @@ def pressure_relief(args: argparse.Namespace, slope_limit_bps: float) -> None:  
             create_time = proc.info.get("create_time", now)
             age = now - create_time
 
-            try:
-                child_cnt = len(proc.children(recursive=True))
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                child_cnt = 0
+            child_cnt = descendants[pid]
 
             memory_info = proc.info.get("memory_info")
             if not memory_info:
@@ -645,6 +683,8 @@ def pressure_relief(args: argparse.Namespace, slope_limit_bps: float) -> None:  
     for _score, target, slope_mb_min in sorted(candidates, key=lambda c: c[0], reverse=True):
         if isinstance(target, psutil.Process):
             kill_process(target, "pressure", slope_mb_min, args)
+            if args.dry_run:
+                return  # nothing is freed, so this would go on through every process
         else:
             container_id, container_name = target
             kill_docker_container(container_id, container_name, "pressure", args)
@@ -654,6 +694,510 @@ def pressure_relief(args: argparse.Namespace, slope_limit_bps: float) -> None:  
             break
     else:
         print("! Pressure persists—no remaining candidates.")
+
+
+# ─────────────  Keep the Mac responsive: CPU hogs, strays, zombies  ─────────
+# The stray rules follow two Claude Code mods, node-close (c) AnnihilationWizard and
+# rest-in-pid (c) jwchang0206, both MIT, widened from one session to the whole system.
+SMOOTH_SEC = 15  # time constant of the smoothed CPU usage
+BUSY_SEC = 30  # the Mac counts as busy after this long above --cpu-high
+CALM_SEC = 60  # full speed comes back after this long below it
+LONE_FACTOR = 5  # a hog on a Mac that is not busy may run this many times longer
+STRAY_CHECK_SEC = 30
+CLAUDE_STRAY_SEC = 120  # started by a Claude session that has ended
+NODE_STRAY_SEC = 600  # Node, or a tool of a Node project, whose parent is gone
+ZOMBIE_SEC = 600
+RAM_CRITICAL_PCT = 97  # from here on, pressure relief no longer spares AI models
+BIG_PROCESS = 300 * 1024**2
+
+# setpriority(2) on macOS: background mode, which moves a process to the efficiency cores.
+PRIO_DARWIN_PROCESS, PRIO_DARWIN_BG = 4, 0x1000
+
+SYSTEM_PATHS = re.compile(r"^/(System|usr/libexec|usr/sbin|usr/lib|sbin)/")
+APP_PATHS = re.compile(r"^/(System|Applications|Library|usr/libexec|usr/sbin|sbin)/")
+TOOLCHAIN_PATHS = re.compile(r"^/(Library/Java|Library/Developer/CommandLineTools|Library/Frameworks/Python\.framework|Applications/Xcode[^/]*\.app/Contents/Developer)/")
+INTERPRETER = re.compile(r"^(python|node|bun|deno|ruby|uv|sh$|bash$|zsh$)", re.I)
+NODE_NAME = re.compile(r"^(node(js)?|bun|deno)$")
+KEEPERS = {"tmux", "screen", "zellij", "PM2", "pm2", "mosh-server", "sshd", "login"}
+
+AI_NAME = re.compile(
+    r"llama|ggml|gguf|kobold|^lms$|lm[ _-]?studio|mlx|mplx|plllm|vllm|whisper|parakeet|diffusion|comfyui|gpt4all|draw ?things|llm-ext|^(sd|sd-cli|sd-server|exo|jan)$",
+    re.I,
+)
+AI_PATH = re.compile(r"/(LM Studio|vMLX|Ollama|Jan|GPT4All|Draw Things|MLX Core|StartComfyUI)\.app/|/\.lmstudio/|/\.?llm-externalizer/|/ComfyUI/|/(llama\.cpp|stable-diffusion\.cpp)/", re.I)
+AI_FILE = re.compile(r"/(libmlx|mlx\.metallib|libllama|libggml|libwhisper|libstable-diffusion|libtorch|libonnxruntime|liblmstudio)|\.(gguf|ggml|safetensors)$", re.I)
+
+ProcKey = tuple[int, float]  # PID and start time: a reused PID is another process
+AiModels: set[ProcKey] = set()  # processes found to run an AI model
+
+
+def key_of(proc: psutil.Process) -> ProcKey:
+    return proc.pid, proc.create_time()
+
+
+def program_names(proc: psutil.Process) -> tuple[list[str], str]:
+    """The names a process goes by (program, and the script or module it runs), and their paths."""
+    argv = proc.cmdline()
+    paths = [proc.name(), *argv[:1]]
+    if argv and INTERPRETER.match(os.path.basename(argv[0])) and not {"-c", "-e"} & set(argv[1:4]):  # those are followed by code, not by a name
+        paths += [part for part in argv[1:] if not part.startswith("-")][:1]
+    with contextlib.suppress(psutil.AccessDenied, FileNotFoundError):
+        paths.append(proc.exe())
+    return [os.path.basename(path) for path in paths], "\n".join(paths)
+
+
+def ai_model_pids(procs: Iterable[psutil.Process]) -> set[int]:
+    """Which of these run an AI model: by name, or by a loaded AI library or model file, whatever the name."""
+    found: set[int] = set()
+    unknown: dict[int, ProcKey] = {}
+    for proc in procs:
+        with contextlib.suppress(psutil.Error, OSError):
+            key = key_of(proc)
+            if key not in AiModels:
+                names, paths = program_names(proc)
+                if not any(AI_NAME.search(name) for name in names) and not AI_PATH.search(paths):
+                    unknown[proc.pid] = key
+                    continue
+                AiModels.add(key)
+            found.add(proc.pid)
+    if unknown:
+        try:
+            output = subprocess.run(["/usr/sbin/lsof", "-nP", "-w", "-F", "pn", "-p", ",".join(map(str, unknown))], capture_output=True, text=True, check=False, timeout=15).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return found | set(unknown)  # cannot tell, so spare them this time
+        pid = 0
+        for line in output.splitlines():
+            if line.startswith("p"):
+                pid = int(line[1:])
+            elif pid in unknown and AI_FILE.search(line[1:]):
+                AiModels.add(unknown[pid])
+                found.add(pid)
+    return found
+
+
+def footprint(pid: int) -> int:
+    """Memory a process is charged for, in bytes. RSS leaves out GPU memory, where MLX keeps its models."""
+    usage = (ctypes.c_uint64 * 12)()  # struct rusage_info_v0: a 16 byte UUID, then ten counters
+    if sys.platform != "darwin" or ctypes.CDLL("/usr/lib/libproc.dylib").proc_pid_rusage(pid, 0, ctypes.byref(usage)) != 0:
+        return 0
+    return int(usage[9])
+
+
+def ignores_hangup(pid: int) -> bool:
+    """True for a process started with nohup. Node resets this, so it is never recognised there."""
+    if sys.platform != "darwin":
+        return False
+    mib, record, size = (ctypes.c_int * 4)(1, 14, 1, pid), ctypes.create_string_buffer(1024), ctypes.c_size_t(1024)  # KERN_PROC_PID
+    if ctypes.CDLL(None).sysctl(mib, 4, record, ctypes.byref(size), None, 0) != 0 or size.value < 236:
+        return False
+    same_layout = int.from_bytes(record.raw[40:44], sys.byteorder) == pid  # struct kinfo_proc: p_pid, then p_sigignore at 232
+    return same_layout and bool(record.raw[232] & 1)
+
+
+def front_app_pid() -> int | None:
+    """PID of the app the user is working in, or None when it cannot be found out."""
+    try:
+        user = os.stat("/dev/console").st_uid
+        as_user = ["launchctl", "asuser", str(user)] if os.geteuid() == 0 else []
+        front = subprocess.run([*as_user, "lsappinfo", "front"], capture_output=True, text=True, check=False, timeout=5).stdout.strip()
+        info = subprocess.run([*as_user, "lsappinfo", "info", "-only", "pid", front], capture_output=True, text=True, check=False, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    match = re.search(r'"?pid"?\s*=\s*(\d+)', info)
+    return int(match.group(1)) if match else None
+
+
+def is_exempt(name: str, args: argparse.Namespace) -> bool:
+    return name in WHITELIST or name in args.exempt
+
+
+def is_claude(proc: psutil.Process) -> bool:
+    argv = proc.cmdline()
+    return os.path.basename(argv[0] if argv else proc.name()).split(" ")[0] in {"claude", "claude.exe"} or any("@anthropic-ai/claude-code/cli" in part for part in argv[:2])
+
+
+def end_processes(procs: list[psutil.Process], reason: str, args: argparse.Namespace) -> int:
+    """End these processes, in this order: SIGTERM, then SIGKILL for what is left. Returns how many ended."""
+    named: list[tuple[psutil.Process, str]] = []
+    for proc in procs:
+        with contextlib.suppress(psutil.Error):
+            named.append((proc, f"PID {proc.pid} ({proc.name()}), reason={reason}"))
+    if args.dry_run:
+        for _, text in named:
+            log(f"[DRY RUN] Would kill {text}")
+        return 0
+    for proc, text in named:
+        try:
+            proc.terminate()  # psutil refuses when the PID was reused
+        except psutil.AccessDenied:
+            log(f"Failed to kill {text}: access denied")
+        except psutil.NoSuchProcess:
+            pass
+    _, alive = psutil.wait_procs([proc for proc, _ in named], timeout=3)
+    for proc in alive:
+        with contextlib.suppress(psutil.Error):
+            proc.kill()
+    _, alive = psutil.wait_procs(alive, timeout=2)
+    ended = 0
+    for proc, text in named:
+        if proc in alive:
+            log(f"Failed to kill {text}: it is still running")
+        else:
+            ended += 1
+            print(f"[{reason.upper()}] Killed {text}")
+            log(f"Killed {text}")
+    return ended
+
+
+def with_descendants(proc: psutil.Process) -> list[psutil.Process]:
+    """A process and everything below it, deepest first, so that no child is orphaned halfway."""
+    return [*reversed(proc.children(recursive=True)), proc]
+
+
+@dataclass
+class CpuGroup:
+    """One process group. A build is many short processes, so the group is what gets judged."""
+
+    usage: float = 0.0  # smoothed, percent of one core
+    hot_since: float | None = None
+    slowed_at: float | None = None
+    is_lone: bool = False  # slowed although the Mac was not busy
+    backoff: int = 1
+    rates: dict[psutil.Process, float] = field(default_factory=dict)
+
+
+class CpuGuard:
+    """Slows down what keeps the CPU full for long, and kills it when that does not help."""
+
+    def __init__(self, args: argparse.Namespace) -> None:
+        self.args = args
+        self.cores = psutil.cpu_count() or 1
+        self.groups: dict[int, CpuGroup] = {}
+        self.seconds: dict[ProcKey, float] = {}
+        self.sampled_at: float | None = None
+        self.sampled_wall = 0.0
+        self.system: tuple[float, float] | None = None  # busy and total seconds of all cores
+        self.load = 0.0
+        self.busy_since: float | None = None
+        self.calm_since: float | None = None
+        self.wait_until = 0.0
+        self.state_file = LOG_FILE.with_suffix(".slowed.json")
+        self.restore_after_crash()
+
+    # ── measuring ────────────────────────────────────────────────────────────
+    def measure(self, procs: list[psutil.Process], now: float) -> None:
+        times = psutil.cpu_times()
+        system = (sum(times) - times.idle, sum(times))
+        seconds: dict[ProcKey, float] = {}
+        rates: dict[int, dict[psutil.Process, float]] = defaultdict(dict)
+        elapsed = now - self.sampled_at if self.sampled_at is not None else 0.0
+        for proc in procs:
+            used, started = proc.info["cpu_times"], proc.info["create_time"]
+            if not used or proc.pid <= 1:
+                continue
+            key = proc.pid, started
+            seconds[key] = used.user + used.system
+            before = self.seconds.get(key, 0.0 if started and started >= self.sampled_wall else None)
+            if elapsed <= 0 or before is None:
+                continue
+            try:
+                group = os.getpgid(proc.pid)
+            except OSError:
+                group = proc.pid
+            rates[group][proc] = max(0.0, seconds[key] - before) / elapsed * 100
+        if elapsed > 0:
+            weight = 1 - math.exp(-elapsed / SMOOTH_SEC)
+            if self.system and system[1] > self.system[1]:
+                self.load += weight * ((system[0] - self.system[0]) / (system[1] - self.system[1]) * 100 - self.load)
+            self.groups = {pgid: group for pgid, group in self.groups.items() if pgid in rates}
+            for pgid, members in rates.items():
+                group_state = self.groups.setdefault(pgid, CpuGroup())
+                group_state.rates = members
+                group_state.usage += weight * (sum(members.values()) - group_state.usage)
+                if group_state.usage >= self.args.cpu:
+                    group_state.hot_since = group_state.hot_since if group_state.hot_since is not None else now
+                elif group_state.usage < self.args.cpu * 0.7:
+                    group_state.hot_since = None
+            is_busy, is_calm = self.load >= self.args.cpu_high, self.load < self.args.cpu_high - 15
+            self.busy_since = (self.busy_since if self.busy_since is not None else now) if is_busy else None
+            self.calm_since = (self.calm_since if self.calm_since is not None else now) if is_calm else None
+        self.seconds, self.system, self.sampled_at, self.sampled_wall = seconds, system, now, time.time()
+
+    # ── deciding ─────────────────────────────────────────────────────────────
+    def cycle(self, procs: list[psutil.Process], protected: set[int], now: float) -> None:
+        self.measure(procs, now)
+        is_busy = self.busy_since is not None and now - self.busy_since >= BUSY_SEC
+        for pgid, group in self.groups.items():
+            if group.slowed_at is None:
+                continue
+            calm_for = now - self.calm_since if self.calm_since is not None else 0.0
+            if group.hot_since is None:
+                self.restore(pgid, group, "it has calmed down")
+            elif not group.is_lone and calm_for >= CALM_SEC * group.backoff:
+                self.restore(pgid, group, "the Mac is calm")
+                # Each time it has to be slowed again, it stays slow twice as long: otherwise a
+                # build would swing between full speed and slow until it ends.
+                group.backoff = min(group.backoff * 2, 32)
+                group.hot_since = now
+        if now < self.wait_until:
+            return
+        hot = sorted(((pgid, group) for pgid, group in self.groups.items() if group.hot_since is not None), key=lambda item: -item[1].usage)
+        for pgid, group in hot:
+            assert group.hot_since is not None
+            hot_for = now - group.hot_since
+            patience = self.args.cpu_time * (0.5 if group.usage >= self.cores * 50 else 1)
+            if group.slowed_at is not None:
+                if now - group.slowed_at >= self.args.cpu_kill_time and (is_busy or self.args.hunting_mode):
+                    self.kill(pgid, group, protected, now)
+                    return
+            elif hot_for >= patience and (is_busy or hot_for >= self.args.cpu_time * LONE_FACTOR):
+                self.slow(pgid, group, protected, now, is_lone=not is_busy)
+                return
+
+    def targets(self, group: CpuGroup, protected: set[int]) -> list[psutil.Process]:
+        """The members that may be touched, or none when they are not what uses the CPU."""
+        front = front_app_pid()
+        members = []
+        for proc in group.rates:
+            with contextlib.suppress(psutil.Error):
+                if proc.pid == front:
+                    return []
+                if proc.pid in protected or is_exempt(proc.name(), self.args):
+                    continue
+                if self.args.iterm_only and not is_descendant_of_iterm(proc):
+                    continue
+                members.append(proc)
+        models = ai_model_pids(members)
+        members = [proc for proc in members if proc.pid not in models]
+        return members if sum(group.rates[proc] for proc in members) >= self.args.cpu * 0.7 else []
+
+    def describe(self, pgid: int, group: CpuGroup) -> str:
+        top = max(group.rates, key=lambda proc: group.rates[proc])
+        others = f" and {len(group.rates) - 1} more" if len(group.rates) > 1 else ""
+        return f"{top.info['name']} (PID {top.pid}, group {pgid}){others} at {group.usage:.0f}% of a core, Mac {self.load:.0f}% busy"
+
+    def slow(self, pgid: int, group: CpuGroup, protected: set[int], now: float, is_lone: bool) -> None:
+        slowed = 0
+        for proc in self.targets(group, protected):
+            if self.args.dry_run:
+                slowed += 1
+                continue
+            with contextlib.suppress(OSError):
+                os.setpriority(PRIO_DARWIN_PROCESS, proc.pid, PRIO_DARWIN_BG)
+                slowed += 1
+        if not slowed:  # protected, an AI model, or not ours to change: look again after another full wait
+            group.hot_since = now
+            return
+        group.slowed_at, group.is_lone = now, is_lone
+        self.wait_until = now + SMOOTH_SEC  # see what it changes before the next one
+        log(f"{'[DRY RUN] Would slow' if self.args.dry_run else 'Slowed'} down {self.describe(pgid, group)}")
+        self.save_state()
+
+    def restore(self, pgid: int, group: CpuGroup, why: str) -> None:
+        group.slowed_at = None
+        if not self.args.dry_run:
+            # All members, because children started in the meantime have inherited the slow mode.
+            self.full_speed({pgid})
+            log(f"Back to full speed: group {pgid}, {why}")
+        self.save_state()
+
+    def kill(self, pgid: int, group: CpuGroup, protected: set[int], now: float) -> None:
+        doomed = []
+        for proc in self.targets(group, protected):
+            with contextlib.suppress(psutil.Error, OSError):
+                if not SYSTEM_PATHS.match(proc.exe()):
+                    doomed.append(proc)
+        group.slowed_at = now  # when nothing can be killed, wait as long again
+        self.wait_until = now + BUSY_SEC
+        if not doomed:
+            return
+        text = self.describe(pgid, group)
+        doomed.sort(key=lambda proc: proc.create_time(), reverse=True)  # children first
+        if end_processes(doomed, "cpu", self.args):
+            notify("CPU hog killed", f"{text} and slowing it down did not help.")
+
+    # ── undoing ──────────────────────────────────────────────────────────────
+    @staticmethod
+    def full_speed(groups: set[int]) -> None:
+        for proc in psutil.process_iter():
+            with contextlib.suppress(OSError):
+                if os.getpgid(proc.pid) in groups:
+                    os.setpriority(PRIO_DARWIN_PROCESS, proc.pid, 0)
+
+    def save_state(self) -> None:
+        """Remember what is slowed, so that a crash of this tool does not leave it slow for good."""
+        slowed = [[proc.pid, proc.info["create_time"], pgid] for pgid, group in self.groups.items() if group.slowed_at is not None for proc in group.rates]
+        with contextlib.suppress(OSError):
+            if slowed and not self.args.dry_run:
+                self.state_file.write_text(json.dumps(slowed), encoding="utf-8")
+            else:
+                self.state_file.unlink(missing_ok=True)
+
+    def restore_after_crash(self) -> None:
+        try:
+            saved = json.loads(self.state_file.read_text(encoding="utf-8"))
+            groups = {int(pgid) for pid, started, pgid in saved if psutil.pid_exists(pid) and psutil.Process(pid).create_time() == started and os.getpgid(pid) == pgid}
+        except (OSError, ValueError, TypeError, psutil.Error):
+            return
+        self.full_speed(groups)
+        self.state_file.unlink(missing_ok=True)
+
+    def close(self) -> None:
+        for pgid, group in self.groups.items():
+            if group.slowed_at is not None:
+                self.restore(pgid, group, "the tool is stopping")
+
+
+def launchd_jobs(uids: set[int]) -> tuple[set[int], set[int]]:
+    """PIDs that launchd started as jobs, and the users for which it could be asked."""
+
+    def ask(*command: str) -> str:
+        try:
+            return subprocess.run(["launchctl", *command], capture_output=True, text=True, check=False, timeout=10).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+
+    pids = {int(line.split("\t")[0]) for line in ask("list").splitlines() if line.split("\t")[0].isdigit()}
+    known = set()
+    for uid in uids:
+        jobs = {int(pid) for domain in ("gui", "user") for pid in re.findall(r"^\s+([1-9]\d*)\s+\S+\s+\S+\s*$", ask("print", f"{domain}/{uid}"), re.M)}
+        if jobs:
+            known.add(uid)
+            pids |= jobs
+    return pids, known
+
+
+def session_is_running(env: dict[str, str], proc: psutil.Process) -> bool | None:
+    """Whether the Claude session that started a process still runs. None when no session started it."""
+    try:
+        host = int(env["CLAUDE_PID"])
+    except (KeyError, ValueError):
+        session = env.get("CLAUDE_CODE_SESSION_ID")
+        if not session:
+            return None
+        folder = Path(pwd.getpwuid(proc.uids().real).pw_dir) / ".claude" / "sessions"
+        entries = list(folder.glob("*.json"))
+        for entry in entries:
+            try:
+                saved = json.loads(entry.read_text(encoding="utf-8"))
+                if isinstance(saved, dict) and saved.get("sessionId") == session and psutil.pid_exists(int(entry.stem)):
+                    return True
+            except (OSError, ValueError):
+                continue  # half written, or not a session
+        return not entries  # without a register nothing can be said, so count it as running
+    try:
+        # A process that took over the PID of an ended session has started after its child.
+        return psutil.Process(host).create_time() <= proc.create_time() + 2
+    except psutil.NoSuchProcess:
+        return False
+
+
+class StrayGuard:
+    """Ends processes that were left behind, and parents that pile up zombies."""
+
+    def __init__(self, args: argparse.Namespace) -> None:
+        self.args = args
+        self.next_check = 0.0
+        self.first_seen: dict[ProcKey, float] = {}
+        self.zombies_since: dict[ProcKey, float] = {}
+        self.told: set[ProcKey] = set()
+        self.asked: dict[ProcKey, float] = {}
+
+    def cycle(self, procs: list[psutil.Process], protected: set[int], now: float) -> None:
+        if now < self.next_check:
+            return
+        self.next_check = now + STRAY_CHECK_SEC
+        self.check_zombies(procs, protected, now)
+        if not self.args.iterm_only:  # a stray has no parents, so no terminal either
+            self.check_strays(procs, protected, now)
+
+    # ── strays ───────────────────────────────────────────────────────────────
+    def patience(self, proc: psutil.Process) -> tuple[str, int] | None:
+        """Why a process without a parent is a stray, and how long to wait. None when it is not one."""
+        argv = proc.cmdline()
+        program = argv[0] if argv else ""
+        path = proc.exe()
+        if proc.terminal() or (APP_PATHS.match(path) and not TOOLCHAIN_PATHS.match(path)):
+            return None
+        if proc.name() in KEEPERS or program.split(" ")[0] in KEEPERS or is_claude(proc) or ignores_hangup(proc.pid):
+            return None
+        is_running = session_is_running(proc.environ(), proc)
+        if is_running:
+            return None
+        if is_running is False:
+            return "claude-leftover", CLAUDE_STRAY_SEC
+        is_node = NODE_NAME.match(os.path.basename(program.split(" ")[0])) or "/node_modules/" in program
+        return ("node-stray", NODE_STRAY_SEC) if is_node else None
+
+    def is_in_use(self, tree: list[psutil.Process], protected: set[int]) -> bool:
+        """A server, an AI model, a protected process or a live Claude session keeps the whole tree."""
+        for proc in tree:
+            if proc.pid in protected or is_exempt(proc.name(), self.args) or is_claude(proc):
+                return True
+            if any(conn.status == psutil.CONN_LISTEN for conn in proc.net_connections(kind="inet")):
+                return True
+            if any(conn.laddr for conn in proc.net_connections(kind="unix")):  # bound to a path: a server too
+                return True
+        return bool(ai_model_pids(tree))
+
+    def check_strays(self, procs: list[psutil.Process], protected: set[int], now: float) -> None:
+        orphans = [proc for proc in procs if proc.info["ppid"] == 1 and proc.info["status"] != psutil.STATUS_ZOMBIE]
+        users: dict[psutil.Process, int] = {}
+        for proc in orphans:
+            with contextlib.suppress(psutil.Error):
+                if proc.uids().real >= 500 and (os.geteuid() == 0 or proc.uids().real == os.getuid()):
+                    users[proc] = proc.uids().real
+        jobs, known = launchd_jobs(set(users.values()))
+        seen: dict[ProcKey, float] = {}
+        for proc, uid in users.items():
+            if uid not in known or proc.pid in jobs:
+                continue
+            try:
+                why = self.patience(proc)
+                if why is None:
+                    continue
+                reason, patience = why
+                key = key_of(proc)
+                seen[key] = self.first_seen.get(key, now)
+                if now - seen[key] < patience:
+                    continue
+                tree = with_descendants(proc)
+                if self.is_in_use(tree, protected):
+                    continue
+                end_processes(tree, reason, self.args)
+                seen[key] = now
+            except (psutil.Error, OSError, KeyError):  # what cannot be read is not judged
+                continue
+        self.first_seen = seen
+
+    # ── zombies ──────────────────────────────────────────────────────────────
+    def check_zombies(self, procs: list[psutil.Process], protected: set[int], now: float) -> None:
+        """A zombie holds no memory and cannot be killed: it goes when its parent collects it, or ends."""
+        counts = Counter(proc.info["ppid"] for proc in procs if proc.info["status"] == psutil.STATUS_ZOMBIE)
+        since: dict[ProcKey, float] = {}
+        for pid, count in counts.items():
+            if pid <= 1:
+                continue
+            with contextlib.suppress(psutil.Error, OSError):
+                parent = psutil.Process(pid)
+                key = key_of(parent)
+                since[key] = self.zombies_since.get(key, now)
+                if now - since[key] < ZOMBIE_SEC:
+                    continue
+                if key not in self.told:
+                    self.told.add(key)
+                    log(f"{count} zombie(s) left by PID {pid} ({parent.name()}) for {ZOMBIE_SEC // 60} minutes")
+                if count < self.args.zombies or pid in protected or is_exempt(parent.name(), self.args) or is_claude(parent) or SYSTEM_PATHS.match(parent.exe()):
+                    continue
+                if key not in self.asked:
+                    self.asked[key] = now
+                    if not self.args.dry_run:
+                        parent.send_signal(signal.SIGCHLD)
+                elif now - self.asked[key] >= 60:
+                    end_processes([parent], "zombies", self.args)
+        self.zombies_since = since
+        self.told &= since.keys()
+        self.asked = {key: at for key, at in self.asked.items() if key in since}
 
 
 # ───────────────────────────── Main monitor  ────────────────────────────────
@@ -677,6 +1221,19 @@ def monitor(args: argparse.Namespace) -> None:
     if hasattr(args, "docker") and args.docker:
         log("Docker container monitoring enabled")
 
+    if os.geteuid() == 0:
+        with contextlib.suppress(OSError):
+            os.nice(-10)  # stay able to act on a Mac that is full
+    cpu_guard = None if args.no_cpu_guard else CpuGuard(args)
+    stray_guard = None if args.no_stray_guard else StrayGuard(args)
+    try:
+        monitor_loop(args, sys_info, dyn_params, cpu_guard, stray_guard)
+    finally:
+        if cpu_guard:
+            cpu_guard.close()
+
+
+def monitor_loop(args: argparse.Namespace, sys_info: SystemInfo, dyn_params: DynamicParams, cpu_guard: CpuGuard | None, stray_guard: StrayGuard | None) -> None:
     while True:
         now = time.time()
         vm = psutil.virtual_memory()
@@ -692,7 +1249,8 @@ def monitor(args: argparse.Namespace) -> None:
             monitor_docker_containers(args, dyn_params, sys_info)
 
         listed_pids: set[int] = set()
-        for proc in psutil.process_iter(["pid", "name", "memory_info", "create_time"]):
+        listed: list[psutil.Process] = []
+        for proc in psutil.process_iter(["pid", "ppid", "name", "status", "memory_info", "create_time", "cpu_times"]):
             listed_pids.add(proc.pid)
             try:
                 # psutil 6+ keeps the cached name and start time of the old process when a PID
@@ -701,10 +1259,11 @@ def monitor(args: argparse.Namespace) -> None:
                 if not proc.is_running():
                     ProcessTable.pop(proc.pid, None)
                     continue
+                listed.append(proc)
                 if proc.pid in protected_pids:
                     continue
                 name = proc.info["name"] or ""
-                if name in WHITELIST:
+                if is_exempt(name, args):
                     continue
                 if hasattr(args, "iterm_only") and args.iterm_only and not is_descendant_of_iterm(proc):
                     continue
@@ -732,6 +1291,12 @@ def monitor(args: argparse.Namespace) -> None:
                 if is_leaking(trk, dyn_params.current_slope, dyn_params.current_growth):
                     trk.suspect_runs += 1
                     if trk.suspect_runs >= dyn_params.current_confirmations:
+                        if ai_model_pids([proc]):
+                            # Loading a model grows by gigabytes in seconds, like the worst leak.
+                            log(f"Not a leak: PID {pid} ({name}) runs an AI model")
+                            trk.reset()
+                            trk.exempt_until = now + args.cool
+                            continue
                         # Predictive check: will this process likely crash the system?
                         if is_critical_threat(trk, vm.percent, sys_info):
                             kill_process(
@@ -769,6 +1334,10 @@ def monitor(args: argparse.Namespace) -> None:
             del ProcessTable[pid]
 
         pressure_relief(args, dyn_params.current_slope)
+        if cpu_guard:
+            cpu_guard.cycle(listed, protected_pids, time.monotonic())
+        if stray_guard:
+            stray_guard.cycle(listed, protected_pids, time.monotonic())
         time.sleep(args.interval)
 
 
@@ -876,7 +1445,10 @@ def daemon_arguments(args: argparse.Namespace) -> list[str]:
         if name in skip or value == parser.get_default(name):
             continue
         flag = "--" + name.replace("_", "-")
-        result += [flag] if value is True else [flag, str(value)]
+        if isinstance(value, list):
+            result += [part for item in value for part in (flag, str(item))]
+        else:
+            result += [flag] if value is True else [flag, str(value)]
     return result
 
 
@@ -910,6 +1482,7 @@ def install_daemon(args: argparse.Namespace) -> None:
         "ProgramArguments": [os.path.abspath(sys.executable), os.path.abspath(__file__), *daemon_arguments(args)],
         "EnvironmentVariables": environment,
         "RunAtLoad": True,
+        "ProcessType": "Interactive",  # without the CPU limits of a background job: it has to work when the Mac is full
         "KeepAlive": True,
         "StandardOutPath": str(LOG_FILE),
         "StandardErrorPath": str(LOG_FILE),
@@ -1121,6 +1694,17 @@ EXAMPLES:
         help="Enable Docker container monitoring. Tracks and kills containers with memory leaks. Requires Docker CLI to be installed.",
     )
 
+    # CPU hogs, strays and zombies
+    p.add_argument("--cpu", type=int, default=90, help="CPU usage, in percent of one core, from which a process group counts as a hog. (default: 90)")
+    p.add_argument("--cpu-time", type=int, default=120, help="Seconds a hog may keep the Mac busy before it is slowed down. Half of that when it uses half of all cores, five times that when the Mac is not busy. (default: 120)")
+    p.add_argument("--cpu-kill-time", type=int, default=180, help="Seconds after slowing it down until a hog is killed, if the Mac is still busy, or in hunting mode. (default: 180)")
+    p.add_argument("--cpu-high", type=int, default=85, help="CPU usage of the whole Mac, in percent, from which it counts as busy. (default: 85)")
+    p.add_argument("--zombies", type=int, default=50, help="Number of zombies from which the parent that left them is killed. (default: 50)")
+    p.add_argument("--exempt", action="append", default=[], metavar="NAME", help="Never touch processes with this name. Can be repeated. AI model runtimes are recognised by themselves.")
+    p.add_argument("--no-cpu-guard", action="store_true", help="Do not slow down or kill CPU hogs")
+    p.add_argument("--no-stray-guard", action="store_true", help="Do not kill stray processes and parents of zombies")
+    p.add_argument("--dry-run", action="store_true", help="Only write to the log what would be done. Nothing is killed or slowed down")
+
     # Operation modes
     mode_group = p.add_mutually_exclusive_group()
     mode_group.add_argument(
@@ -1171,7 +1755,9 @@ def main() -> None:
         sys.exit("Error: --history must be at least 2 samples")
     if args.slope < 0 or args.growth < 0:
         sys.exit("Error: --slope and --growth must be non-negative")
-    for name, minimum in {"conf": 1, "recent": 1, "grace": 0, "cool": 0, "child_wt": 0, "notify_threshold": 1, "notify_window": 1}.items():
+    if not 50 <= args.cpu_high <= 100:
+        sys.exit("Error: --cpu-high must be from 50 to 100")
+    for name, minimum in {"conf": 1, "recent": 1, "grace": 0, "cool": 0, "child_wt": 0, "notify_threshold": 1, "notify_window": 1, "cpu": 10, "cpu_time": 10, "cpu_kill_time": 30, "zombies": 1}.items():
         if getattr(args, name) < minimum:
             sys.exit(f"Error: --{name.replace('_', '-')} must be at least {minimum}")
     if hasattr(args, "leak_threshold") and (args.leak_threshold < 0 or args.leak_threshold > 100):
@@ -1193,6 +1779,9 @@ def main() -> None:
     elif args.stop:
         daemon_ctl("unload")
     else:
+        # launchd stops the daemon with SIGTERM. Leave through the normal way out, so that
+        # everything that was slowed down gets its full speed back.
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
         try:
             monitor(args)
         except KeyboardInterrupt:

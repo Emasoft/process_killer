@@ -60,6 +60,9 @@ Process Killer is a macOS memory management watchdog that monitors and kills pro
 - **Two Operation Modes**:
   - **Protection Mode** (default): Only kills leaks when system RAM is critical (>=85%)
   - **Hunting Mode**: Aggressively kills all detected memory leaks
+- **CPU Guard**: Slows down, then kills, what keeps the Mac busy for a long time
+- **Stray Cleanup**: Ends Node processes and Claude Code leftovers without a parent, and parents that pile up zombies
+- **AI Models Are Safe**: Recognises llama.cpp, MLX, LM Studio and others, and does not take a loading model for a leak
 - **Docker Container Support**: Monitor and kill containers with memory leaks
 - **Adaptive Heuristics**: Automatically adjusts parameters based on system configuration
 - **Predictive Killing**: Terminates processes before they can crash the system
@@ -114,7 +117,7 @@ sudo uv run python process_killer.py --hunting-mode
 3. **Verify Installation**:
    ```bash
    uv run python process_killer.py --version
-   # Output: Process Killer v1.1.1
+   # Output: Process Killer v1.2.0
    ```
 
 ### System Requirements
@@ -161,6 +164,10 @@ usage: process_killer.py [-h] [--version]
                          [--notify-window NOTIFY_WINDOW] [--iterm-only]
                          [--docker] [--protection-mode | --hunting-mode]
                          [--leak-threshold LEAK_THRESHOLD]
+                         [--cpu CPU] [--cpu-time CPU_TIME]
+                         [--cpu-kill-time CPU_KILL_TIME] [--cpu-high CPU_HIGH]
+                         [--zombies ZOMBIES] [--exempt NAME]
+                         [--no-cpu-guard] [--no-stray-guard] [--dry-run]
 ```
 
 #### Key Options:
@@ -179,6 +186,14 @@ usage: process_killer.py [-h] [--version]
 - `--protection-mode`: Only kill when RAM is high (default)
 - `--hunting-mode`: Kill all detected leaks
 - `--leak-threshold`: Min RAM % for protection mode (default: 85)
+- `--cpu CPU`: CPU usage, in percent of one core, that makes a process group a hog (default: 90)
+- `--cpu-time SECONDS`: How long a hog may keep the Mac busy before it is slowed down (default: 120)
+- `--cpu-kill-time SECONDS`: How long after that it is killed if the Mac is still busy (default: 180)
+- `--cpu-high PERCENT`: CPU usage of the whole Mac that counts as busy (default: 85)
+- `--zombies COUNT`: Zombies from which their parent is killed (default: 50)
+- `--exempt NAME`: Never touch processes with this name, can be repeated
+- `--no-cpu-guard`, `--no-stray-guard`: Turn these parts off
+- `--dry-run`: Only log what would be done
 
 ### Examples
 
@@ -227,6 +242,36 @@ When system RAM exceeds `--high` threshold:
    - Number of child processes
    - Current memory usage
 2. Highest-scoring processes are terminated until RAM drops below `--low`
+
+### CPU Hogs
+
+What keeps the CPU full for a long time makes the Mac unresponsive, even when nothing leaks. The tool adds up the CPU usage of each process group, so a build made of many small processes counts as one.
+
+| Situation | What happens |
+|---|---|
+| The whole Mac is at `--cpu-high` or more, and a group has used at least `--cpu` percent of a core for `--cpu-time` seconds (half of that if it uses half of all cores) | It is slowed down: macOS runs it in background mode, on the efficiency cores |
+| The Mac is still that busy `--cpu-kill-time` seconds later | It is killed |
+| The Mac is not that busy | It is slowed down after five times `--cpu-time`, and killed only in hunting mode |
+
+Full speed comes back when the group calms down, when the Mac has been calm for a minute, and when the tool stops. The app in front and the whitelisted processes are never touched. Programs of macOS itself can be slowed down, but are not killed.
+
+### Stray Processes and Zombies
+
+- **Node strays**: Node, Bun, Deno or a tool below `node_modules` whose parent has been gone for 10 minutes.
+- **Claude leftovers**: processes started by a Claude Code session that has ended, after 2 minutes.
+- **Zombies**: a zombie holds no memory and cannot be killed. A parent that has kept `--zombies` or more of them for 10 minutes is asked to collect them, and killed a minute later if it does not.
+
+Always kept: jobs of launchd, servers that listen on a port or a socket, processes in a terminal or started with `nohup`, tmux, PM2, AI models, and anything around a running Claude session. Node hides that it was started with `nohup`, so use `--exempt` for a Node job that has to outlive its terminal.
+
+The rules follow [node-close](https://github.com/AnnihilationWizard/node-close) and [rest-in-pid](https://github.com/jwchang0206/rest-in-pid), both MIT.
+
+### AI Models
+
+A model that loads grows by gigabytes in seconds, like the worst leak. The runtimes (llama.cpp, the MLX family, vMLX, LM Studio, Ollama, stable-diffusion.cpp, Whisper, vLLM, llm-ext and others) are recognised by name, or by the AI library or model file they have loaded. They never count as a leak, a CPU hog or a stray. Below 97% RAM they are not killed to free memory, and their share does not make the tool kill other processes.
+
+### Try It First
+
+`--dry-run` only writes to the log what would be done.
 
 ### Adaptive Behavior
 
