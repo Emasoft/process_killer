@@ -3,7 +3,7 @@
 # This file lists all Python packages required to run process_killer.py
 # Install with: pip install -r requirements.txt
 #
-# Python 3.8+ required (for walrus operator, typed dicts, and modern typing)
+# Python 3.10+ required
 
 # Process and system utilities library
 # psutil provides cross-platform access to process and system information

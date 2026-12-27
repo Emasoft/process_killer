@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "process-killer"
-version = "1.1.0"
+version = "1.1.1"
 description = "macOS memory leak detector and killer with Docker support"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -35,6 +35,7 @@ dev = [
     "ruff>=0.17.8",
     "mypy>=2.5.0",
     "types-psutil",
+    "pytest>=9",
     # Not on Python 3.10: there it pulls in a filelock version with known vulnerabilities.
     "pre-commit>=4.6.2; python_version >= '3.11'",
     "commitizen>=4.21.0",
@@ -76,6 +77,9 @@ ignore = [
     "B007",  # unused loop variable
 ]
 
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["ARG"]  # fakes take the arguments of what they replace
+
 [tool.ruff.lint.isort]
 known-first-party = ["process_killer"]
 
@@ -95,15 +99,19 @@ warn_no_return = true
 follow_imports = "normal"
 ignore_missing_imports = true
 
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
 [tool.commitizen]
 name = "cz_conventional_commits"
-version = "1.1.0"
+version = "1.1.1"
 version_files = [
     "_version.py:__version__",
     "pyproject.toml:version"
 ]
 tag_format = "v$version"
-update_changelog_on_bump = true
+update_changelog_on_bump = false  # it would delete the old version headings
 bump_message = "bump: version $current_version → $new_version"
 annotated_tag = true
 

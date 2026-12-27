@@ -62,17 +62,6 @@ repos:
       - id: mixed-line-ending
         args: ['--fix=lf']
 
-  # git-cliff changelog generator
-  - repo: local
-    hooks:
-      - id: git-cliff
-        name: Update CHANGELOG.md
-        entry: git-cliff --output CHANGELOG.md
-        language: system
-        pass_filenames: false
-        always_run: true
-        stages: [pre-push]
-
 # Global configuration
 default_language_version:
   python: python3.12

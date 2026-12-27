@@ -32,28 +32,28 @@ every heuristic can be tuned at runtime.
 USAGE EXAMPLES
 ────────────────────────────────────────────────────────────────────────────
 # 1) Ad-hoc run with defaults
-sudo ./memory_leak_killer.py
+sudo ./process_killer.py
 
 # 2) More aggressive leak detection (steeper slope, larger growth window)
-sudo ./memory_leak_killer.py --slope 30 --growth 150 --history 10
+sudo ./process_killer.py --slope 30 --growth 150 --history 10
 
 # 3) Guard only what you start from iTerm2
-sudo ./memory_leak_killer.py --iterm-only
+sudo ./process_killer.py --iterm-only
 
 # 4) Install as a LaunchDaemon that starts at boot
-sudo ./memory_leak_killer.py --install-daemon
+sudo ./process_killer.py --install-daemon
 
 # 5) Raise a notification after the same (name,parent) gets killed 5 × in 15 min
-sudo ./memory_leak_killer.py --notify-threshold 5 --notify-window 900
+sudo ./process_killer.py --notify-threshold 5 --notify-window 900
 
 # 6) Run in hunting mode to kill all leaks regardless of RAM usage
-sudo ./memory_leak_killer.py --hunting-mode
+sudo ./process_killer.py --hunting-mode
 
 # 7) Run in protection mode with custom threshold (only kill when RAM ≥ 90%)
-sudo ./memory_leak_killer.py --protection-mode --leak-threshold 90
+sudo ./process_killer.py --protection-mode --leak-threshold 90
 
 # 8) Monitor both processes and Docker containers
-sudo ./memory_leak_killer.py --docker --slope 15 --growth 30
+sudo ./process_killer.py --docker --slope 15 --growth 30
 ────────────────────────────────────────────────────────────────────────────
 """
 
@@ -75,7 +75,7 @@ from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import TypedDict
 
 import psutil
 
@@ -295,6 +295,11 @@ class ProcTracker:
         self.suspect_runs = 0
 
 
+class ContainerStats(TypedDict):
+    name: str
+    memory_usage_bytes: int
+
+
 # Type definitions
 KillRecord = dict[tuple[str, str], list[float]]  # (proc_name, parent_name) → kill timestamps
 
@@ -320,14 +325,10 @@ def log(msg: str) -> None:
         pass  # Continue logging even if rotation fails
 
     try:
-        with LOG_FILE.open("a") as fp:
+        with LOG_FILE.open("a", encoding="utf-8") as fp:
             fp.write(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {msg}\n")
     except OSError:
         pass  # Fail silently to avoid disrupting monitoring
-
-
-def esc(s: str) -> str:  # simple shell-safe escaper for osascript strings
-    return s.replace('"', '\\"')
 
 
 def is_critical_threat(trk: ProcTracker, vm_percent: float, sys_info: SystemInfo) -> bool:
@@ -360,33 +361,17 @@ def should_kill_leak(args: argparse.Namespace) -> bool:
     return bool(vm.percent >= leak_threshold)
 
 
-def handle_critical_leak(proc: psutil.Process, args: argparse.Namespace) -> None:  # noqa: ARG001
-    """Handle a critical leak that threatens system stability."""
-    try:
-        name = proc.name()
-        pid = proc.pid
-        rss_mb = proc.memory_info().rss / 1024 / 1024
-
-        # Send urgent notification
-        notify(
-            "CRITICAL Memory Leak!",
-            f"{name} (PID {pid}) using {rss_mb:.0f}MB and growing rapidly. Killed to prevent system crash.",
-        )
-
-        # Log critical event
-        log(f"CRITICAL: Predictive kill of {name} (PID {pid}) to prevent system crash")
-    except (psutil.NoSuchProcess, psutil.AccessDenied):
-        pass
-
-
 def notify(title: str, message: str) -> None:
     """
     Fire a macOS user notification via AppleScript.
     Runs best when invoked as root from launchd (no extra privileges needed).
     """
-    script = f'display notification "{esc(message)}" with title "{esc(title)}"'
+    # The text goes in as arguments, never into the script: a process can choose its own name,
+    # and this may run as root.
+    script = ["on run argv", "display notification (item 1 of argv) with title (item 2 of argv)", "end run"]
+    command = ["osascript", *(part for line in script for part in ("-e", line)), "--", message, title]
     with contextlib.suppress(subprocess.TimeoutExpired):
-        subprocess.run(["osascript", "-e", script], check=False, timeout=5)
+        subprocess.run(command, capture_output=True, check=False, timeout=5)
 
 
 def window_stats(hist: deque[tuple[float, int]]) -> tuple[float, int]:
@@ -441,7 +426,7 @@ def is_descendant_of_iterm(proc: psutil.Process) -> bool:
     return False
 
 
-def get_docker_container_stats() -> dict[str, dict[str, Any]]:
+def get_docker_container_stats() -> dict[str, ContainerStats]:
     """Get memory stats for all running Docker containers."""
     try:
         # Get container stats in JSON format
@@ -457,7 +442,7 @@ def get_docker_container_stats() -> dict[str, dict[str, Any]]:
                 log("Docker command not found. Please install Docker.")
             return {}
 
-        stats = {}
+        stats: dict[str, ContainerStats] = {}
         for line in result.stdout.strip().split("\n"):
             if line:
                 data = json.loads(line)
@@ -471,14 +456,9 @@ def get_docker_container_stats() -> dict[str, dict[str, Any]]:
                 mem_usage = data.get("MemUsage", "0B / 0B")
                 usage_parts = mem_usage.split(" / ")
                 if len(usage_parts) == 2:
-                    current = parse_memory_string(usage_parts[0])
-                    limit = parse_memory_string(usage_parts[1])
-
                     stats[container_id] = {
                         "name": data.get("Name", container_id),
-                        "memory_usage_bytes": current,
-                        "memory_limit_bytes": limit,
-                        "memory_percent": (current / limit * 100) if limit > 0 else 0,
+                        "memory_usage_bytes": parse_memory_string(usage_parts[0]),
                     }
         return stats
     except (json.JSONDecodeError, KeyError, ValueError) as e:
@@ -507,6 +487,8 @@ def parse_memory_string(mem_str: str) -> int:
         "MIB": 1024**2,
         "GB": 1024**3,
         "GIB": 1024**3,
+        "TB": 1024**4,
+        "TIB": 1024**4,
     }
 
     return int(value * multipliers.get(unit, 1))
@@ -516,7 +498,10 @@ def kill_docker_container(container_id: str, container_name: str, reason: str, a
     """Kill a Docker container."""
     try:
         # First try to stop gracefully
-        subprocess.run(["docker", "stop", "-t", "10", container_id], check=False, timeout=15)
+        result = subprocess.run(["docker", "stop", "-t", "10", container_id], capture_output=True, text=True, check=False, timeout=15)
+        if result.returncode != 0:
+            log(f"Failed to stop container {container_id} ({container_name}): {result.stderr.strip()}")
+            return
 
         msg = f"Killed Docker container {container_id} ({container_name}), reason={reason}"
         print(f"[{reason.upper()}] {msg}")
@@ -566,12 +551,21 @@ def kill_process(proc: psutil.Process, reason: str, slope_mb_min: float, args: a
             proc.wait(timeout=5)
         except psutil.TimeoutExpired:
             proc.kill()
-    except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+            proc.wait(timeout=5)
+    except psutil.NoSuchProcess:
+        return
+    except (psutil.AccessDenied, psutil.TimeoutExpired, OSError) as e:
+        if reason != "pressure":  # pressure relief tries every process, so this would flood the log
+            log(f"Failed to kill PID {pid} ({name}), reason={reason}: {e}")
         return
 
     msg = f"Killed PID {pid} ({name}) parent={parent_name} rss={rss_mb:.1f} MB, slope≈{slope_mb_min:.1f} MB/min, reason={reason}"
     print(f"[{reason.upper()}] {msg}")
     log(msg)
+
+    # Only now: the notification can take seconds, and it must not announce a kill that failed.
+    if reason == "critical-leak":
+        notify("CRITICAL Memory Leak!", f"{name} (PID {pid}) used {rss_mb:.0f}MB and grew rapidly. Killed to prevent system crash.")
 
     # ── recidivism tracking & notification ─────────────────────────────
     key = (name, parent_name)
@@ -598,7 +592,7 @@ def pressure_relief(args: argparse.Namespace, slope_limit_bps: float) -> None:  
 
     now = time.time()
     protected_pids = own_process_tree()
-    candidates: list[tuple[float, Any, float, str]] = []  # score, target, slope, type
+    candidates: list[tuple[float, psutil.Process | tuple[str, str], float]] = []  # score, process or (container id, name), slope
 
     for proc in psutil.process_iter(["pid", "name", "create_time", "memory_info"]):
         try:
@@ -630,7 +624,7 @@ def pressure_relief(args: argparse.Namespace, slope_limit_bps: float) -> None:  
 
             score = (trk.suspect_runs if trk else 0) * 20 + slope_mb_min * 2 + max(0, (args.recent - age) / args.recent) * 10 + child_cnt * args.child_wt + rss_mb / 100
 
-            candidates.append((score, proc, slope_mb_min, "process"))
+            candidates.append((score, proc, slope_mb_min))
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
 
@@ -646,12 +640,12 @@ def pressure_relief(args: argparse.Namespace, slope_limit_bps: float) -> None:  
 
                 score = (trk.suspect_runs) * 20 + slope_mb_min * 2 + memory_mb / 100
 
-                candidates.append((score, (container_id, stats["name"]), slope_mb_min, "container"))
+                candidates.append((score, (container_id, stats["name"]), slope_mb_min))
 
-    for _score, target, slope_mb_min, target_type in sorted(candidates, key=lambda c: c[0], reverse=True):
-        if target_type == "process":
+    for _score, target, slope_mb_min in sorted(candidates, key=lambda c: c[0], reverse=True):
+        if isinstance(target, psutil.Process):
             kill_process(target, "pressure", slope_mb_min, args)
-        else:  # container
+        else:
             container_id, container_name = target
             kill_docker_container(container_id, container_name, "pressure", args)
 
@@ -683,11 +677,12 @@ def monitor(args: argparse.Namespace) -> None:
     if hasattr(args, "docker") and args.docker:
         log("Docker container monitoring enabled")
 
-    protected_pids = own_process_tree()
-
     while True:
         now = time.time()
         vm = psutil.virtual_memory()
+
+        # Looked up again in each cycle: a parent can exit and its PID can go to another process.
+        protected_pids = own_process_tree()
 
         # Dynamically adjust parameters based on pressure
         dyn_params.adjust_for_pressure(vm.percent)
@@ -739,7 +734,6 @@ def monitor(args: argparse.Namespace) -> None:
                     if trk.suspect_runs >= dyn_params.current_confirmations:
                         # Predictive check: will this process likely crash the system?
                         if is_critical_threat(trk, vm.percent, sys_info):
-                            handle_critical_leak(proc, args)
                             kill_process(
                                 proc,
                                 "critical-leak",
@@ -834,14 +828,43 @@ def is_daemon_installed() -> bool:
     return Path(DAEMON_PLIST_PATH).exists()
 
 
-def is_daemon_running() -> bool:
-    """Check if the daemon is currently running."""
-    result = subprocess.run(
-        ["launchctl", "list", "com.memoryleakkiller.monitor"],
-        capture_output=True,
-        timeout=10,
-    )
-    return result.returncode == 0
+def daemon_pid() -> int | None:
+    """PID of the daemon, 0 when launchd has it loaded but no process runs, None when it is not loaded."""
+    result = subprocess.run(["launchctl", "list", "com.memoryleakkiller.monitor"], capture_output=True, text=True, check=False, timeout=10)
+    if result.returncode != 0:
+        return None
+    match = re.search(r'"PID" = (\d+);', result.stdout)
+    return int(match.group(1)) if match else 0
+
+
+def start_daemon_service() -> str | None:
+    """Start the daemon. Returns None once it has stayed up for two seconds, or the error text."""
+    error = ""
+    for command in (["bootstrap", "system", DAEMON_PLIST_PATH], ["load", DAEMON_PLIST_PATH]):
+        # The legacy command can exit with 0 after a failure, so look at the daemon itself.
+        result = subprocess.run(["launchctl", *command], capture_output=True, text=True, check=False, timeout=10)
+        error = result.stderr.strip() or error
+        time.sleep(1)
+        pid = daemon_pid()
+        time.sleep(2)
+        if pid and daemon_pid() == pid:
+            return None
+        if pid is not None:
+            return f"it exits right after its start, see {LOG_FILE}"
+    return error or "Unknown error"
+
+
+def stop_daemon_service() -> str | None:
+    """Stop and unload the daemon. Returns None, or the error text."""
+    error = ""
+    for command in (["bootout", "system", DAEMON_PLIST_PATH], ["unload", DAEMON_PLIST_PATH]):
+        result = subprocess.run(["launchctl", *command], capture_output=True, text=True, check=False, timeout=10)
+        error = result.stderr.strip() or error
+        for _ in range(10):  # launchd may need a few seconds
+            if daemon_pid() is None:
+                return None
+            time.sleep(0.5)
+    return error or "Unknown error"
 
 
 def daemon_arguments(args: argparse.Namespace) -> list[str]:
@@ -878,6 +901,10 @@ def install_daemon(args: argparse.Namespace) -> None:
     docker = shutil.which("docker") if args.docker else None
     if docker:
         environment["PATH"] = f"/usr/bin:/bin:/usr/sbin:/sbin:{Path(docker).parent}"
+        # Keep the choice of Docker engine. Only these names: every user can read the file, and other
+        # DOCKER_ variables can hold passwords. The config folder defaults to a path below HOME.
+        engine = ("DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH")
+        environment.update({name: os.environ[name] for name in engine if name in os.environ})
     plist = {
         "Label": "com.memoryleakkiller.monitor",
         "ProgramArguments": [os.path.abspath(sys.executable), os.path.abspath(__file__), *daemon_arguments(args)],
@@ -890,29 +917,14 @@ def install_daemon(args: argparse.Namespace) -> None:
     Path(DAEMON_PLIST_PATH).write_bytes(plistlib.dumps(plist))
     os.chmod(DAEMON_PLIST_PATH, 0o644)
 
-    # Use modern launchctl bootstrap (macOS 10.10+)
-    result = subprocess.run(
-        ["launchctl", "bootstrap", "system", DAEMON_PLIST_PATH],
-        capture_output=True,
-        timeout=10,
-    )
-
-    if result.returncode != 0:
-        # Fallback to legacy load command for older macOS
-        result = subprocess.run(
-            ["launchctl", "load", DAEMON_PLIST_PATH],
-            capture_output=True,
-            timeout=10,
-        )
-
-    if result.returncode == 0:
+    error = start_daemon_service()
+    if error:
+        log(f"Daemon install failed: {error}")
+        print(f"Warning: Daemon installed but failed to start: {error}")
+        print("The daemon will start automatically on next boot.")
+    else:
         log("Daemon installed and started")
         print("Launch-daemon installed and started.")
-    else:
-        error_msg = result.stderr.decode().strip() if result.stderr else "Unknown error"
-        log(f"Daemon install failed: {error_msg}")
-        print(f"Warning: Daemon installed but failed to start: {error_msg}")
-        print("The daemon will start automatically on next boot.")
 
 
 def uninstall_daemon() -> None:
@@ -922,21 +934,12 @@ def uninstall_daemon() -> None:
         print("Daemon is not installed.")
         return
 
-    # Try modern bootout first, fallback to legacy unload
-    result = subprocess.run(
-        ["launchctl", "bootout", "system", DAEMON_PLIST_PATH],
-        capture_output=True,
-        timeout=10,
-    )
-
-    if result.returncode != 0:
-        subprocess.run(
-            ["launchctl", "unload", DAEMON_PLIST_PATH],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=10,
-        )
-
+    # Keep the plist when the daemon does not stop: without it, --stop cannot reach the daemon.
+    if daemon_pid() is not None:
+        error = stop_daemon_service()
+        if error:
+            log(f"Daemon removal failed: {error}")
+            sys.exit(f"Error: the daemon is still running, so it was not removed: {error}")
     Path(DAEMON_PLIST_PATH).unlink(missing_ok=True)
     log("Daemon removed")
     print("Launch-daemon removed.")
@@ -951,57 +954,19 @@ def daemon_ctl(action: str) -> None:
         print("Run with --install-daemon first to install it.")
         sys.exit(1)
 
-    if action == "load":
-        if is_daemon_running():
-            print("Daemon is already running.")
-            return
-
-        # Try modern bootstrap, fallback to legacy load
-        result = subprocess.run(
-            ["launchctl", "bootstrap", "system", DAEMON_PLIST_PATH],
-            capture_output=True,
-            timeout=10,
-        )
-
-        if result.returncode != 0:
-            result = subprocess.run(
-                ["launchctl", "load", DAEMON_PLIST_PATH],
-                capture_output=True,
-                timeout=10,
-            )
-
-        if result.returncode == 0:
-            print("Daemon started.")
-        else:
-            error_msg = result.stderr.decode().strip() if result.stderr else "Unknown error"
-            print(f"Failed to start daemon: {error_msg}")
-            sys.exit(1)
-
-    elif action == "unload":
-        if not is_daemon_running():
-            print("Daemon is not running.")
-            return
-
-        # Try modern bootout, fallback to legacy unload
-        result = subprocess.run(
-            ["launchctl", "bootout", "system", DAEMON_PLIST_PATH],
-            capture_output=True,
-            timeout=10,
-        )
-
-        if result.returncode != 0:
-            result = subprocess.run(
-                ["launchctl", "unload", DAEMON_PLIST_PATH],
-                capture_output=True,
-                timeout=10,
-            )
-
-        if result.returncode == 0:
-            print("Daemon stopped.")
-        else:
-            error_msg = result.stderr.decode().strip() if result.stderr else "Unknown error"
-            print(f"Failed to stop daemon: {error_msg}")
-            sys.exit(1)
+    start = action == "load"
+    pid = daemon_pid()
+    if start and pid:
+        print("Daemon is already running.")
+        return
+    if not start and pid is None:
+        print("Daemon is not running.")
+        return
+    error = start_daemon_service() if start else stop_daemon_service()
+    if error:
+        print(f"Failed to {'start' if start else 'stop'} daemon: {error}")
+        sys.exit(1)
+    print("Daemon started." if start else "Daemon stopped.")
 
 
 # ────────────────────────────  CLI / argparse  ──────────────────────────────
@@ -1033,19 +998,19 @@ been killed ≥ --notify-threshold times within --notify-window seconds.
 
 EXAMPLES:
   # Default protection mode (safe for production)
-  sudo ./memory_leak_killer.py
+  sudo ./process_killer.py
 
   # Aggressive leak hunting (for development)
-  sudo ./memory_leak_killer.py --hunting-mode --slope 10 --growth 20
+  sudo ./process_killer.py --hunting-mode --slope 10 --growth 20
 
   # Custom thresholds for sensitive systems
-  sudo ./memory_leak_killer.py --high 80 --low 70 --leak-threshold 75
+  sudo ./process_killer.py --high 80 --low 70 --leak-threshold 75
 
   # Monitor only terminal-spawned processes
-  sudo ./memory_leak_killer.py --iterm-only --hunting-mode
+  sudo ./process_killer.py --iterm-only --hunting-mode
 
   # Include Docker container monitoring
-  sudo ./memory_leak_killer.py --docker --hunting-mode
+  sudo ./process_killer.py --docker --hunting-mode
 """
     p = argparse.ArgumentParser(
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -1198,14 +1163,17 @@ def main() -> None:
             sys.exit("Error: Docker command not found. Please install Docker to use --docker option.")
 
     # Validate arguments
-    if args.high <= args.low:
-        sys.exit(f"Error: --high ({args.high}) must be greater than --low ({args.low})")
+    if not 0 < args.low < args.high <= 100:
+        sys.exit(f"Error: --high ({args.high}) must be greater than --low ({args.low}), and both must be from 1 to 100")
     if args.interval < 1:
         sys.exit("Error: --interval must be at least 1 second")
     if args.history < 2:
         sys.exit("Error: --history must be at least 2 samples")
     if args.slope < 0 or args.growth < 0:
         sys.exit("Error: --slope and --growth must be non-negative")
+    for name, minimum in {"conf": 1, "recent": 1, "grace": 0, "cool": 0, "child_wt": 0, "notify_threshold": 1, "notify_window": 1}.items():
+        if getattr(args, name) < minimum:
+            sys.exit(f"Error: --{name.replace('_', '-')} must be at least {minimum}")
     if hasattr(args, "leak_threshold") and (args.leak_threshold < 0 or args.leak_threshold > 100):
         sys.exit("Error: --leak-threshold must be between 0 and 100")
 
