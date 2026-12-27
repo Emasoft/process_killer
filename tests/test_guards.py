@@ -107,34 +107,37 @@ def is_alive(proc: psutil.Process) -> bool:
 
 
 # ── CPU: measuring, with a real hog ──────────────────────────────────────────
-def run_cpu_guard(args: argparse.Namespace, monkeypatch: pytest.MonkeyPatch, *pids: int, seconds: float, after_slowing: float | None = None, protected: set[int] | None = None) -> tuple[pk.CpuGuard, list[tuple[int, int]]]:
+def run_cpu_guard(args: argparse.Namespace, monkeypatch: pytest.MonkeyPatch, *pids: int, seconds: float, only_slow: bool = False, protected: set[int] | None = None) -> tuple[pk.CpuGuard, list[tuple[int, int]], list[int]]:
     """Run the guard on a Mac that claims to be busy, with short waiting times and a low limit.
 
     The low limit is for a Mac that really is busy: there a slowed hog gets 0.5% of a core. The run
-    ends after `seconds`, or earlier: when a process has ended or would have been killed, or some time after the first slowing.
+    ends when the guard has decided whether to kill, or has slowed something down (`only_slow`), at
+    the latest after `seconds`. Returns the guard, the calls of setpriority and the groups judged.
     """
     calls: list[tuple[int, int]] = []
-    slowed_at: list[float] = []
-    real, started = os.setpriority, time.monotonic()
+    judged: list[int] = []
+    setpriority, kill, started = os.setpriority, pk.CpuGuard.kill, time.monotonic()
 
-    def setpriority(which: int, pid: int, value: int) -> None:
+    def seen_setpriority(which: int, pid: int, value: int) -> None:
         calls.append((pid, value))
-        slowed_at.append(time.monotonic())
-        real(which, pid, value)
+        setpriority(which, pid, value)
 
-    monkeypatch.setattr(pk.os, "setpriority", setpriority)
+    def seen_kill(self: pk.CpuGuard, pgid: int, *rest: Any) -> None:
+        kill(self, pgid, *rest)
+        judged.append(pgid)
+
+    monkeypatch.setattr(pk.os, "setpriority", seen_setpriority)
+    monkeypatch.setattr(pk.CpuGuard, "kill", seen_kill)
     monkeypatch.setattr(pk.psutil, "cpu_times", lambda: _times(100 * (time.monotonic() - started), 0.0))
     monkeypatch.setattr(pk, "SMOOTH_SEC", 2)
     monkeypatch.setattr(pk, "BUSY_SEC", 0.2)
-    args.cpu, args.cpu_time, args.cpu_kill_time = 0.1, 1, 1 if args.cpu_kill_time == 180 else args.cpu_kill_time
+    args.cpu, args.cpu_time, args.cpu_kill_time = 0.1, 1, 1
     guard = pk.CpuGuard(args)
     guard.load = 100.0
-    while time.monotonic() - started < seconds and all(psutil.pid_exists(pid) for pid in pids):
-        if "Would kill" in log_text() or (after_slowing is not None and slowed_at and time.monotonic() - slowed_at[0] >= after_slowing):
-            break
+    while time.monotonic() - started < seconds and not judged and not (only_slow and calls):
         guard.cycle(snapshot(*pids), protected or set(), time.monotonic())
         time.sleep(0.2)
-    return guard, calls
+    return guard, calls, judged
 
 
 class _Times(tuple[float, float]):
@@ -149,7 +152,7 @@ def _times(busy: float, idle: float) -> Any:
 
 def test_real_hog_is_slowed_then_killed(spawn: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     hog = spawn(SPIN)
-    _, calls = run_cpu_guard(options(), monkeypatch, hog.pid, seconds=60)
+    _, calls, _ = run_cpu_guard(options(), monkeypatch, hog.pid, seconds=60)
     assert calls[0] == (hog.pid, pk.PRIO_DARWIN_BG)
     assert "Slowed down" in log_text() and f"Killed PID {hog.pid}" in log_text() and "reason=cpu" in log_text()
     assert log_text().index("Slowed down") < log_text().index("Killed")
@@ -192,13 +195,18 @@ def test_group_is_spared_when_a_protected_member_uses_the_cpu(spawn: Any) -> Non
     assert guard.targets(group, {other.pid}) == [hog]
 
 
-def test_build_of_very_short_jobs_is_seen_through_its_parent(spawn: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    build = spawn("import subprocess, sys\nprint('ready', flush=True)\nwhile True: subprocess.run([sys.executable, '-S', '-c', 'for i in range(1500000): pass'])")
+def test_build_of_very_short_jobs_is_seen_through_its_parent(spawn: Any) -> None:
+    works = "import time; any(time.process_time() > 0.5 for _ in iter(int, 1))"
+    build = spawn(f"import subprocess, sys\nprint('ready', flush=True)\nsys.stdin.readline()\nsubprocess.run([sys.executable, '-S', '-c', {works!r}])\nprint('built', flush=True)\nsys.stdin.readline()", stdin=subprocess.PIPE)
+    guard = pk.CpuGuard(options())
+    guard.measure(snapshot(build.pid), 0.0)
+    build.stdin.write("\n")
+    build.stdin.flush()
+    assert build.stdout.readline() == "built\n"
+    guard.measure(snapshot(build.pid), 1.0)
     own = psutil.Process(build.pid).cpu_times()
-    _, calls = run_cpu_guard(options("--cpu-kill-time", "999"), monkeypatch, build.pid, seconds=30, after_slowing=0)
-    after = psutil.Process(build.pid).cpu_times()
-    assert (after.user + after.system) - (own.user + own.system) < 1, "the work is in the children"
-    assert (build.pid, pk.PRIO_DARWIN_BG) in calls
+    assert own.user + own.system < 0.4, "the work is in the child"
+    assert 50 <= sum(guard.groups[build.pid].rates.values()) < 100
 
 
 def test_time_of_a_child_is_counted_once(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -240,7 +248,7 @@ def test_hog_that_must_not_be_touched(why: str, spawn: Any, monkeypatch: pytest.
         monkeypatch.setattr(pk, "front_app_pid", lambda: hog.pid)
     if why == "dry-run":
         args = options("--dry-run")
-    _, calls = run_cpu_guard(args, monkeypatch, hog.pid, seconds=60 if why == "dry-run" else 3, protected=protected)
+    _, calls, _ = run_cpu_guard(args, monkeypatch, hog.pid, seconds=60 if why == "dry-run" else 3, protected=protected)
     survived = hog.poll() is None
     hog.kill()
     hog.wait()
@@ -313,7 +321,8 @@ def test_hog_that_is_slowed_but_never_killed(why: str, spawn: Any, monkeypatch: 
         monkeypatch.setattr(pk, "KEEPERS", {psutil.Process(pid).name()})
     if why == "system":
         monkeypatch.setattr(pk, "SYSTEM_PATHS", pk.re.compile("^/"))
-    _, calls = run_cpu_guard(options(), monkeypatch, pid, seconds=30, after_slowing=3)
+    _, calls, judged = run_cpu_guard(options(), monkeypatch, pid, seconds=60)
+    assert judged, "the time to kill it has come"
     assert (pid, pk.PRIO_DARWIN_BG) in calls and psutil.pid_exists(pid) and "Killed" not in log_text()
 
 
@@ -370,7 +379,7 @@ def test_what_a_slowed_program_wants_is_measured(spawn: Any, monkeypatch: pytest
 
 def test_speed_is_given_back_on_exit_and_after_a_crash(spawn: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     hog = spawn(SPIN)
-    guard, calls = run_cpu_guard(options("--cpu-kill-time", "999"), monkeypatch, hog.pid, seconds=30, after_slowing=0)
+    guard, calls, _ = run_cpu_guard(options(), monkeypatch, hog.pid, seconds=30, only_slow=True)
     assert guard.state_file.exists() and calls[-1] == (hog.pid, pk.PRIO_DARWIN_BG)
     pk.CpuGuard(options())  # a new start after a crash
     assert calls[-1] == (hog.pid, 0) and not guard.state_file.exists()

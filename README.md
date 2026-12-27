@@ -250,7 +250,7 @@ What keeps the CPU full for a long time makes the Mac unresponsive, even when no
 | Situation | What happens |
 |---|---|
 | The whole Mac is at `--cpu-high` or more, and a group has used at least `--cpu` percent of a core for `--cpu-time` seconds (half of that if it uses half of all cores) | It is slowed down: macOS runs it in background mode, on the efficiency cores |
-| The Mac then stays that busy for another `--cpu-kill-time` seconds | It is killed |
+| The Mac then stays that busy for another `--cpu-kill-time` seconds, and the group still uses that much | It is killed |
 | The Mac is not that busy | It is slowed down after five times `--cpu-time`, and killed only in hunting mode |
 
 Full speed comes back when the group no longer wants the CPU, when it is the app in front, when the Mac has been calm for a minute, and when the tool stops. While the Mac is overloaded, a slowed program can come almost to a halt. A Claude Code session is therefore released as soon as it uses little CPU.
