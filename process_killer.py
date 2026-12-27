@@ -823,14 +823,17 @@ def process_table() -> list[tuple[int, int, float, int, str]] | None:
         seconds, microseconds = struct.unpack_from("=qi", raw, at)
         pid, ppid = struct.unpack_from("=i", raw, at + 40)[0], struct.unpack_from("=i", raw, at + 560)[0]
         rows.append((pid, ppid, seconds + microseconds / 1e6, raw[at + 36], raw[at + 243 : at + 260].split(b"\0")[0].decode(errors="replace")))
-    return rows if any(row[:2] == (os.getpid(), os.getppid()) for row in rows) else None
+    # This process is known well enough to notice another layout: it runs, and its parent, start and name are known.
+    me = psutil.Process()
+    is_known = any(row[:2] == (me.pid, os.getppid()) and abs(row[2] - me.create_time()) < 1 and row[3] == 2 and row[4] and me.name().startswith(row[4][:15]) for row in rows)
+    return rows if is_known else None
 
 
 def list_processes() -> list[psutil.Process]:
     """All processes, each with the fields of LISTED in `info`, as from psutil.process_iter().
 
     psutil asks macOS several times about each process. With 1100 processes that took 100 ms, 2 percent
-    of a core all the time; this takes 5. Every listing replaces the `info` of the processes.
+    of a core all the time. Every listing replaces the `info` of the processes.
     """
     rows = process_table()
     if rows is None:
@@ -845,8 +848,10 @@ def list_processes() -> list[psutil.Process]:
                 created = proc.create_time()
             if seen_as != short_name:  # new, or it runs another program now
                 name = proc.name()
-        except psutil.Error:  # it has ended
+        except psutil.NoSuchProcess:  # it has ended
             continue
+        except psutil.Error:
+            created, name = started, short_name
         KnownProcesses[pid, started] = proc, created, short_name, name
         is_readable = libproc().proc_pidinfo(pid, 4, ctypes.c_uint64(0), usage, 96) == 96
         proc.info = {

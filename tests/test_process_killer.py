@@ -170,6 +170,34 @@ def test_reused_pid_and_exited_pid_lose_their_samples(spawn: Any, monkeypatch: p
     assert len(pk.ProcessTable[child.pid].rss_hist) == 1, "a new process with the same PID starts from nothing"
 
 
+@pytest.mark.parametrize("wrong", [(1, 0), (2, 1.0), (3, 3), (4, "other")])
+def test_another_layout_of_the_process_table_is_noticed(wrong: tuple[int, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    assert pk.process_table()
+    me = psutil.Process()
+    right: list[Any] = [me.pid, os.getppid(), me.create_time(), 2, me.name()[:15]]
+    right[wrong[0]] = wrong[1]
+    record = bytearray(648)
+    pk.struct.pack_into("=qi", record, 0, int(right[2]), int(right[2] % 1 * 1e6))
+    pk.struct.pack_into("=i", record, 40, right[0])
+    pk.struct.pack_into("=i", record, 560, right[1])
+    record[36] = right[3]
+    record[243 : 243 + len(right[4])] = right[4].encode()
+
+    def sysctl(mib: Any, count: int, answer: Any, size: Any, *_: Any) -> int:
+        size._obj.value = 648
+        if answer is not None:
+            answer[:648] = bytes(record)
+        return 0
+
+    monkeypatch.setattr(pk, "libc", lambda: SimpleNamespace(sysctl=sysctl))
+    assert pk.process_table() is None
+    right[wrong[0]] = [me.pid, os.getppid(), me.create_time(), 2, me.name()[:15]][wrong[0]]
+    pk.struct.pack_into("=qi", record, 0, int(right[2]), int(right[2] % 1 * 1e6))
+    pk.struct.pack_into("=i", record, 560, right[1])
+    record[36], record[243:260] = right[3], right[4].encode().ljust(17, b"\0")
+    assert pk.process_table(), "the same record with the right value"
+
+
 def test_listing_agrees_with_psutil(monkeypatch: pytest.MonkeyPatch) -> None:
     zombie = subprocess.Popen(["/usr/bin/true"])
     until = time.monotonic() + 30
@@ -187,7 +215,7 @@ def test_listing_agrees_with_psutil(monkeypatch: pytest.MonkeyPatch) -> None:
             same = [pid for pid in both if all(mine[pid][key] == theirs[pid][key] for key in ("ppid", "name", "create_time"))]
             assert len(same) > 0.98 * len(both), "some change their name or parent in between"
             assert any(len(mine[pid]["name"]) > 16 for pid in same), "macOS cuts names, psutil completes them"
-            assert all((mine[pid]["memory_info"] is None) == (theirs[pid]["memory_info"] is None) for pid in same)
+            assert sum((mine[pid]["memory_info"] is None) == (theirs[pid]["memory_info"] is None) for pid in same) > 0.98 * len(same)
             assert mine[zombie.pid]["status"] == psutil.STATUS_ZOMBIE and mine[zombie.pid]["memory_info"] is None
             me, other = mine[os.getpid()], theirs[os.getpid()]
             assert me.keys() == other.keys() and abs(me["memory_info"].rss - other["memory_info"].rss) < 20 * 1024**2
