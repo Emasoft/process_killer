@@ -4,7 +4,7 @@ title: Keep the Mac responsive - CPU hogs, strays, zombies, AI models
 column: dev
 status: tasked
 created: 2026-12-27T19:40:22+0100
-updated: 2026-12-27T19:45:56+0100
+updated: 2026-12-27T20:00:45+0100
 current-owner: main-agent@process-killer
 created-by: main-agent@process-killer
 task-type: feature
@@ -50,6 +50,7 @@ The README describes the behaviour. Decisions behind it:
 - Dry run on a real Mac without a wrong target.
 - Own cost below 2 percent of one core. Result: 0.8 percent.
 - 2026-12-27, after the review: the kill time counts only while the Mac is busy, because a job slowed down earlier would have died about 30 s after another program filled the CPU. Claude sessions, tmux, PM2 and nohup jobs are slowed down at most. 23 of 23 removed protections turn a test red.
+- 2026-12-27, second review: slow mode spreads to children in other process groups, so every process that got it is tracked and restored, by the flag PROC_FLAG_EXT_DARWINBG. All listings ask psutil for the same fields, because it shares one info per process: memory pressure would have stopped the monitor. The CPU time of finished children counts for their parent, else a build of short jobs shows 2 percent. Unreadable sessions and silent lsof spare the process. 36 of 36 removed protections turn a test red. The figure of 23 above counted one of them twice.
 
 ## Not verified
 Run as root, app in front and launchd jobs as root, a real AI model under load, relief of a really overloaded Mac.

@@ -259,6 +259,8 @@ Full speed comes back when the group calms down, when the Mac has been calm for 
 - Slowed down, but not killed: programs of macOS, Claude Code sessions, tmux, PM2, and jobs started with `nohup`.
 - Everything else can be killed, servers included. Protect a server with `--exempt`.
 
+These protections are about the CPU. For a memory leak, or when the RAM is full, only whitelisted and `--exempt` names, AI models, and the tool with its parents are spared.
+
 ### Stray Processes and Zombies
 
 - **Node strays**: Node, Bun, Deno or a tool below `node_modules` whose parent has been gone for 10 minutes.

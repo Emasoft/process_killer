@@ -22,7 +22,7 @@ import pytest
 
 import process_killer as pk
 
-ATTRS = ["pid", "ppid", "name", "status", "memory_info", "create_time", "cpu_times"]
+ATTRS = pk.LISTED
 READY = "print('ready', flush=True)\n"
 SPIN = READY + "while True: pass"
 SLEEP = READY + "import time\ntime.sleep(60)"
@@ -142,6 +142,45 @@ def test_group_of_small_processes_counts_as_one_hog(spawn: Any, monkeypatch: pyt
         os.kill(pid, signal.SIGKILL)
 
 
+def test_group_is_spared_when_a_protected_member_uses_the_cpu(spawn: Any) -> None:
+    hog, other = snapshot(spawn(SLEEP).pid)[0], snapshot(spawn(SLEEP).pid)[0]
+    guard = pk.CpuGuard(options())
+    group = pk.CpuGroup(rates={hog: 90.0, other: 10.0})
+    assert guard.targets(group, {hog.pid}) == []
+    assert guard.targets(group, {other.pid}) == [hog]
+
+
+def test_build_of_very_short_jobs_is_seen_through_its_parent(spawn: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    build = spawn("import subprocess, sys\nprint('ready', flush=True)\nwhile True: subprocess.run([sys.executable, '-S', '-c', 'for i in range(1500000): pass'])")
+    own = psutil.Process(build.pid).cpu_times()
+    _, calls = run_cpu_guard(options("--cpu-kill-time", "999", "--cpu", "50"), monkeypatch, build.pid, seconds=4)
+    after = psutil.Process(build.pid).cpu_times()
+    assert (after.user + after.system) - (own.user + own.system) < 1, "the work is in the children"
+    assert (build.pid, pk.PRIO_DARWIN_BG) in calls
+
+
+def test_time_of_a_child_is_counted_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A child runs for two samples, then its parent collects it, together with all its time."""
+    finished = {1001: 0.0}
+    monkeypatch.setattr(pk, "finished_children_seconds", lambda pid: finished.get(pid, 0.0))
+    monkeypatch.setattr(pk.os, "getpgid", lambda pid: 1001)
+
+    class Fake:
+        def __init__(self, pid: int, ppid: int, spent: float) -> None:
+            self.pid = pid
+            self.info = {"ppid": ppid, "create_time": 1.0, "cpu_times": SimpleNamespace(user=spent, system=0.0)}
+
+    fake: Any = Fake
+
+    guard, seen = pk.CpuGuard(options()), []
+    for now, parent, child in ((0.0, 0.0, 0.0), (10.0, 0.0, 10.0), (20.0, 0.0, None)):
+        if child is None:
+            finished[1001] = 15.0
+        guard.measure([fake(1001, 1, parent), *([fake(1002, 1001, child)] if child is not None else [])], now)
+        seen.append(round(sum(guard.groups[1001].rates.values())) if guard.groups else 0)
+    assert seen == [0, 100, 50]
+
+
 @pytest.mark.parametrize("why", ["idle", "exempt", "protected", "front", "ai-name", "ai-file", "dry-run"])
 def test_hog_that_must_not_be_touched(why: str, spawn: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     code, args, protected = SPIN, options(), set()
@@ -182,7 +221,10 @@ class Simulation:
         self.guard.cores = 10
         monkeypatch.setattr(self.guard, "measure", lambda procs, now: None)
         monkeypatch.setattr(self.guard, "targets", lambda group, protected: [proc])
-        monkeypatch.setattr(self.guard, "full_speed", lambda groups: self.events.append(("restore", self.now)))
+        monkeypatch.setattr(self.guard, "full_speed", lambda keys: self.events.append(("restore", self.now)) if list(keys) else None)
+        monkeypatch.setattr(self.guard, "lost_children", lambda since: [])
+        monkeypatch.setattr(self.guard, "follow_children", lambda procs: None)
+        monkeypatch.setattr(pk, "is_slowed", lambda pid: False)
         monkeypatch.setattr(pk.os, "setpriority", lambda *a: self.events.append(("slow", self.now)))
         monkeypatch.setattr(pk, "end_processes", lambda procs, reason, args: self.events.append(("kill", self.now)))
         monkeypatch.setattr(pk, "SYSTEM_PATHS", pk.re.compile("^$"))
@@ -224,8 +266,10 @@ def test_job_slowed_long_ago_gets_the_full_time_when_the_mac_becomes_busy(simula
 
 
 @pytest.mark.parametrize("why", ["nohup", "claude", "tmux", "system"])
-def test_hog_that_is_slowed_but_never_killed(why: str, spawn: Any, orphan: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    pid = orphan(SPIN, prefix=("nohup",)).pid if why == "nohup" else spawn(SPIN).pid
+def test_hog_that_is_slowed_but_never_killed(why: str, spawn: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    pid = spawn(SPIN).pid
+    if why == "nohup":
+        monkeypatch.setattr(pk, "ignores_hangup", lambda pid: True)
     if why == "claude":
         monkeypatch.setattr(pk, "is_claude", lambda proc: True)
     if why == "tmux":
@@ -277,6 +321,88 @@ def test_speed_is_given_back_on_exit_and_after_a_crash(spawn: Any, monkeypatch: 
     assert calls == [(hog.pid, 0)] and not guard.state_file.exists()
 
 
+# The parent starts a child in another process group when it gets a line, as a shell does with a job.
+STARTS_JOB = READY + "import subprocess, sys, threading, time\nsys.stdin.readline()\nkid = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True)\nprint(kid.pid, flush=True)\nwhile True: pass"
+
+
+@pytest.mark.parametrize("end", ["calm", "exit", "crash", "calm-and-parent-died", "exit-and-parent-died", "crash-and-parent-died"])
+def test_child_in_another_group_gets_its_speed_back_too(end: str, spawn: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    parent = spawn(STARTS_JOB, stdin=subprocess.PIPE)
+    procs = snapshot(parent.pid)
+    guard = pk.CpuGuard(options())
+    guard.groups = {parent.pid: pk.CpuGroup(usage=100, hot_since=0.0, rates={procs[0]: 100.0})}
+    monkeypatch.setattr(guard, "measure", lambda procs, now: None)
+    guard.slow(parent.pid, guard.groups[parent.pid], set(), 0.0, is_lone=False)
+    assert pk.is_slowed(parent.pid)
+    parent.stdin.write("\n")
+    parent.stdin.flush()
+    child = psutil.Process(int(parent.stdout.readline()))
+    try:
+        assert pk.is_slowed(child.pid) and os.getpgid(child.pid) != os.getpgid(parent.pid)
+        if "died" not in end:
+            guard.cycle(snapshot(parent.pid, child.pid), set(), 5.0)
+        else:  # before the guard has seen the child
+            parent.kill()
+            parent.wait()
+        if end.startswith("calm"):
+            guard.restore(parent.pid, guard.groups[parent.pid], "test")
+        elif end.startswith("exit"):
+            guard.close()
+        else:
+            pk.CpuGuard(options())
+        assert not pk.is_slowed(child.pid)
+        assert not guard.state_file.exists()
+        assert "died" in end or not pk.is_slowed(parent.pid)
+    finally:
+        child.kill()
+
+
+def test_child_gets_its_speed_back_when_its_group_has_ended(spawn: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    child = spawn(SLEEP)
+    guard = pk.CpuGuard(options())
+    os.setpriority(pk.PRIO_DARWIN_PROCESS, child.pid, pk.PRIO_DARWIN_BG)
+    guard.touched[pk.key_of(psutil.Process(child.pid))] = 12345
+    guard.cycle(snapshot(child.pid), set(), 5.0)
+    assert not pk.is_slowed(child.pid) and guard.touched == {}
+
+
+def test_process_that_somebody_else_slowed_is_left_as_it_is(spawn: Any) -> None:
+    hog = spawn(SPIN)
+    os.setpriority(pk.PRIO_DARWIN_PROCESS, hog.pid, pk.PRIO_DARWIN_BG)
+    guard = pk.CpuGuard(options())
+    guard.groups = {hog.pid: pk.CpuGroup(usage=100, hot_since=0.0, rates={snapshot(hog.pid)[0]: 100.0})}
+    guard.slow(hog.pid, guard.groups[hog.pid], set(), 0.0, is_lone=False)
+    guard.close()
+    assert pk.is_slowed(hog.pid)
+
+
+def test_short_dip_does_not_restart_the_busy_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    guard, used, total = pk.CpuGuard(options()), 0.0, 0.0
+    since = []
+    monkeypatch.setattr(pk, "SMOOTH_SEC", 0.1)
+    for step, load in enumerate([95, 95, 75, 95, 75, 95, 40, 95]):
+        used, total = used + load, total + 100
+        monkeypatch.setattr(pk.psutil, "cpu_times", lambda used=used, total=total: _times(used, total - used))
+        guard.measure([], float(step))
+        since.append(guard.busy_since)
+    assert since == [None, 1.0, 1.0, 1.0, 1.0, 1.0, None, 7.0]
+
+
+def test_guards_survive_a_cycle_with_memory_pressure(spawn: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """All listings share the objects of psutil, so one must not take away the fields another needs."""
+    child, killed = spawn(SPIN), []
+    real = psutil.process_iter
+    monkeypatch.setattr(pk.psutil, "process_iter", lambda attrs=None: (p for p in real(attrs) if p.pid in (child.pid, os.getpid())))
+    monkeypatch.setattr(pk.psutil, "virtual_memory", lambda: SimpleNamespace(percent=95.0, total=64 * 1024**3))
+    monkeypatch.setattr(pk, "ai_model_pids", lambda procs: set())
+    monkeypatch.setattr(pk, "kill_process", lambda proc, *a, **k: killed.append(proc.pid))
+    cycles = iter(range(3))
+    monkeypatch.setattr(pk.time, "sleep", lambda s: next(cycles, None) is not None or (_ for _ in ()).throw(KeyboardInterrupt))
+    with pytest.raises(KeyboardInterrupt):
+        pk.monitor(options("--cpu-time", "10", "--grace", "0"))
+    assert set(killed) == {child.pid}
+
+
 # ── AI models ────────────────────────────────────────────────────────────────
 @pytest.mark.parametrize(
     "name",
@@ -294,6 +420,20 @@ def test_other_programs_are_not_taken_for_ai_runtimes(name: str) -> None:
 def test_editing_a_file_about_mlx_is_not_running_a_model(spawn: Any) -> None:
     child = spawn("# llama.gguf\n" + SLEEP, "mlx_notes.txt")
     assert pk.ai_model_pids([psutil.Process(child.pid)]) == set()
+
+
+@pytest.mark.parametrize("problem", ["silent", "timeout"])
+def test_process_that_cannot_be_inspected_is_spared(problem: str, spawn: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    child = spawn(SLEEP)
+
+    def lsof(command: list[str], **kwargs: Any) -> Any:
+        if problem == "timeout":
+            raise subprocess.TimeoutExpired(command, 15)
+        return SimpleNamespace(returncode=1, stdout="", stderr="")
+
+    monkeypatch.setattr(pk.subprocess, "run", lsof)
+    assert pk.ai_model_pids([psutil.Process(child.pid)]) == {child.pid}
+    assert not pk.AiModels, "only for this time"
 
 
 def test_loading_a_model_is_not_a_leak(spawn: Any, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -377,7 +517,10 @@ def test_session_register_decides_when_only_the_session_id_is_known(spawn: Any, 
     folder = tmp_path / ".claude" / "sessions"
     folder.mkdir(parents=True)
     assert pk.session_is_running(env, proc) is True, "without a register nothing can be said"
-    (folder / "1.json").write_text("[1, 2")
+    (folder / "notes.json").write_text("[1, 2")
+    (folder / f"{os.getppid()}.json").write_text("[1, 2")
+    assert pk.session_is_running(env, proc) is True, "the entry of a running process cannot be read"
+    (folder / f"{os.getppid()}.json").write_text("[1, 2]")
     (folder / f"{dead_pid()}.json").write_text("[1, 2]")
     assert pk.session_is_running(env, proc) is False
     (folder / f"{os.getpid()}.json").write_text('{"sessionId": "abc"}')
@@ -388,7 +531,7 @@ def test_session_register_decides_when_only_the_session_id_is_known(spawn: Any, 
 SERVER = "import socket\ns = socket.socket()\ns.bind(('127.0.0.1', 0))\ns.listen()\n"
 
 
-@pytest.mark.parametrize("why", ["plain", "live-session", "server", "unix-server", "nohup", "job", "unknown-user", "protected", "exempt", "iterm-only", "dry-run"])
+@pytest.mark.parametrize("why", ["plain", "live-session", "server", "unix-server", "nohup", "nohup-child", "job", "unknown-user", "protected", "exempt", "iterm-only", "dry-run"])
 def test_orphan_that_must_be_kept(why: str, orphan: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     gone, args, protected = {"CLAUDE_PID": dead_pid()}, options(), set()
     if why == "plain":  # no parent, but nothing says that it was left behind
@@ -401,6 +544,8 @@ def test_orphan_that_must_be_kept(why: str, orphan: Any, monkeypatch: pytest.Mon
         path = f"/tmp/pk-test-{os.getpid()}.sock"
         stray = orphan(f"import socket\ns = socket.socket(socket.AF_UNIX)\ns.bind({path!r})\ns.listen()\n" + SLEEP, NODE_TOOL, **gone)
         os.unlink(path)
+    elif why == "nohup-child":
+        stray = orphan("import subprocess, time\nsubprocess.Popen(['nohup', '/bin/sleep', '60'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\ntime.sleep(0.5)\n" + SLEEP, NODE_TOOL, **gone)
     elif why == "nohup":
         stray = orphan(prefix=("nohup",), **gone)
     else:
@@ -454,6 +599,15 @@ def test_parent_that_answers_the_signal_is_kept(spawn: Any) -> None:
     time.sleep(0.5)
     assert parent.children() == []
     guard.cycle(snapshot(parent.pid, *zombies), set(), 700)
+    assert is_alive(parent)
+
+
+def test_iterm_only_leaves_other_parents_of_zombies_alone(spawn: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    parent, zombies = zombie_parent(spawn, 2)
+    monkeypatch.setattr(pk, "is_descendant_of_iterm", lambda proc: False)
+    guard = pk.StrayGuard(options("--zombies", "2", "--iterm-only"))
+    for now in (0, 610, 700, 800):
+        guard.cycle(snapshot(parent.pid, *zombies), set(), now)
     assert is_alive(parent)
 
 

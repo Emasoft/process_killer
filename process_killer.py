@@ -119,6 +119,10 @@ ADJUST_INTERVAL_SEC = 30  # how often to adjust parameters
 LOG_FILE = Path.home() / "memory_leak_killer.log"
 DAEMON_PLIST_PATH = "/Library/LaunchDaemons/com.memoryleakkiller.monitor.plist"
 
+# psutil keeps one object per process and replaces its `info` on every listing. All listings must
+# therefore ask for the same fields, or one of them takes away what another one still needs.
+LISTED = ["pid", "ppid", "name", "status", "memory_info", "create_time", "cpu_times"]
+
 # ──────────────────────  Critical processes never to kill  ──────────────────
 # (union of Apple default daemons, GUI essentials, security agents, etc.)
 WHITELIST = {
@@ -629,13 +633,13 @@ def pressure_relief(args: argparse.Namespace, slope_limit_bps: float) -> None:  
 
     print(f"[PRESSURE] RAM {vm.percent:.1f}% ≥ {args.high}%—relieving…")
     log(f"Pressure {vm.percent:.1f}%: starting relief")
-    descendants = count_descendants({proc.pid: proc.info["ppid"] for proc in psutil.process_iter(["ppid"])})
+    descendants = count_descendants({proc.pid: proc.info["ppid"] for proc in psutil.process_iter(LISTED)})
 
     now = time.time()
     protected_pids = own_process_tree()
     candidates: list[tuple[float, psutil.Process | tuple[str, str], float]] = []  # score, process or (container id, name), slope
 
-    for proc in psutil.process_iter(["pid", "name", "create_time", "memory_info"]):
+    for proc in psutil.process_iter(LISTED):
         try:
             if not proc.is_running():  # exited, or its PID was reused (see monitor())
                 ProcessTable.pop(proc.pid, None)
@@ -765,14 +769,26 @@ def ai_model_pids(procs: Iterable[psutil.Process]) -> set[int]:
             output = subprocess.run(["/usr/sbin/lsof", "-nP", "-w", "-F", "pn", "-p", ",".join(map(str, unknown))], capture_output=True, text=True, check=False, timeout=15).stdout
         except (OSError, subprocess.TimeoutExpired):
             return found | set(unknown)  # cannot tell, so spare them this time
-        pid = 0
+        pid, inspected = 0, set()
         for line in output.splitlines():
             if line.startswith("p"):
                 pid = int(line[1:])
+                inspected.add(pid)
             elif pid in unknown and AI_FILE.search(line[1:]):
                 AiModels.add(unknown[pid])
                 found.add(pid)
+        found |= unknown.keys() - inspected  # lsof said nothing about these, so spare them this time
     return found
+
+
+def finished_children_seconds(pid: int) -> float:
+    """CPU time of the children that a process has collected. A build does nearly all its work in them."""
+    usage = (ctypes.c_uint64 * 18)()  # struct rusage_info_v1: version 0, then the times of the children
+    if sys.platform != "darwin" or ctypes.CDLL("/usr/lib/libproc.dylib").proc_pid_rusage(pid, 1, ctypes.byref(usage)) != 0:
+        return 0.0
+    ratio = (ctypes.c_uint32 * 2)()
+    ctypes.CDLL(None).mach_timebase_info(ratio)
+    return (usage[12] + usage[13]) * ratio[0] / ratio[1] / 1e9
 
 
 def footprint(pid: int) -> int:
@@ -781,6 +797,14 @@ def footprint(pid: int) -> int:
     if sys.platform != "darwin" or ctypes.CDLL("/usr/lib/libproc.dylib").proc_pid_rusage(pid, 0, ctypes.byref(usage)) != 0:
         return 0
     return int(usage[9])
+
+
+def is_slowed(pid: int) -> bool:
+    """True when somebody else put this process in background mode, directly or through its parent."""
+    record = (ctypes.c_uint32 * 34)()  # struct proc_bsdinfo, which starts with the flags
+    if sys.platform != "darwin" or ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidinfo(pid, 3, ctypes.c_uint64(0), record, 136) != 136:
+        return False
+    return bool(record[0] & 0x10000)  # PROC_FLAG_EXT_DARWINBG
 
 
 def ignores_hangup(pid: int) -> bool:
@@ -880,6 +904,7 @@ class CpuGuard:
         self.cores = psutil.cpu_count() or 1
         self.groups: dict[int, CpuGroup] = {}
         self.seconds: dict[ProcKey, float] = {}
+        self.parents: dict[ProcKey, int | None] = {}
         self.sampled_at: float | None = None
         self.sampled_wall = 0.0
         self.system: tuple[float, float] | None = None  # busy and total seconds of all cores
@@ -887,6 +912,8 @@ class CpuGuard:
         self.busy_since: float | None = None
         self.calm_since: float | None = None
         self.wait_until = 0.0
+        self.touched: dict[ProcKey, int] = {}  # processes in slow mode because of this guard, and their group
+        self.slow_since = 0.0
         self.state_file = LOG_FILE.with_suffix(".slowed.json")
         self.restore_after_crash()
 
@@ -897,12 +924,21 @@ class CpuGuard:
         seconds: dict[ProcKey, float] = {}
         rates: dict[int, dict[psutil.Process, float]] = defaultdict(dict)
         elapsed = now - self.sampled_at if self.sampled_at is not None else 0.0
+        # The time of a finished child is added to its parent. Take off what was counted while it ran.
+        parents: dict[ProcKey, int | None] = {}
+        listed = {(proc.pid, proc.info["create_time"]) for proc in procs}
+        collected: dict[int | None, float] = defaultdict(float)
+        for key, spent in self.seconds.items():
+            if key not in listed:
+                collected[self.parents.get(key)] += spent
         for proc in procs:
             used, started = proc.info["cpu_times"], proc.info["create_time"]
-            if not used or proc.pid <= 1:
-                continue
             key = proc.pid, started
-            seconds[key] = used.user + used.system
+            if not used or proc.pid <= 1:
+                if key in self.seconds:  # a zombie: its parent has not been charged for it yet
+                    seconds[key], parents[key] = self.seconds[key], proc.info["ppid"]
+                continue
+            seconds[key], parents[key] = used.user + used.system + finished_children_seconds(proc.pid), proc.info["ppid"]
             before = self.seconds.get(key, 0.0 if started and started >= self.sampled_wall else None)
             if elapsed <= 0 or before is None:
                 continue
@@ -910,7 +946,7 @@ class CpuGuard:
                 group = os.getpgid(proc.pid)
             except OSError:
                 group = proc.pid
-            rates[group][proc] = max(0.0, seconds[key] - before) / elapsed * 100
+            rates[group][proc] = max(0.0, seconds[key] - before - collected.get(proc.pid, 0.0)) / elapsed * 100
         if elapsed > 0:
             weight = 1 - math.exp(-elapsed / SMOOTH_SEC)
             if self.system and system[1] > self.system[1]:
@@ -919,19 +955,32 @@ class CpuGuard:
             for pgid, members in rates.items():
                 group_state = self.groups.setdefault(pgid, CpuGroup())
                 group_state.rates = members
-                group_state.usage += weight * (sum(members.values()) - group_state.usage)
+                # Capped, because the whole time of a child that could not be read arrives at once.
+                group_state.usage += weight * (min(sum(members.values()), self.cores * 100) - group_state.usage)
                 if group_state.usage >= self.args.cpu:
                     group_state.hot_since = group_state.hot_since if group_state.hot_since is not None else now
                 elif group_state.usage < self.args.cpu * 0.7:
                     group_state.hot_since = None
             is_busy, is_calm = self.load >= self.args.cpu_high, self.load < self.args.cpu_high - 15
-            self.busy_since = (self.busy_since if self.busy_since is not None else now) if is_busy else None
+            # Once busy, the Mac stays busy until it is calm. A short dip must not restart the clock.
+            if is_busy:
+                self.busy_since = self.busy_since if self.busy_since is not None else now
+            elif is_calm:
+                self.busy_since = None
             self.calm_since = (self.calm_since if self.calm_since is not None else now) if is_calm else None
-        self.seconds, self.system, self.sampled_at, self.sampled_wall = seconds, system, now, time.time()
+        self.seconds, self.parents, self.system, self.sampled_at, self.sampled_wall = seconds, parents, system, now, time.time()
 
     # ── deciding ─────────────────────────────────────────────────────────────
     def cycle(self, procs: list[psutil.Process], protected: set[int], now: float) -> None:
         self.measure(procs, now)
+        self.follow_children(procs)
+        # Children that live on after their group has ended, or was killed.
+        left = [key for key, owner in self.touched.items() if owner not in self.groups or self.groups[owner].slowed_at is None]
+        if left:
+            self.full_speed(left)
+            for key in left:
+                del self.touched[key]
+            self.save_state()
         is_busy = self.busy_since is not None and now - self.busy_since >= BUSY_SEC
         for pgid, group in self.groups.items():
             if group.slowed_at is None:
@@ -978,7 +1027,8 @@ class CpuGuard:
                 members.append(proc)
         models = ai_model_pids(members)
         members = [proc for proc in members if proc.pid not in models]
-        return members if sum(group.rates[proc] for proc in members) >= self.args.cpu * 0.7 else []
+        # Shares, not a limit: one slow reading must not start the whole wait again.
+        return members if sum(group.rates[proc] for proc in members) * 2 >= sum(group.rates.values()) else []
 
     def describe(self, pgid: int, group: CpuGroup) -> str:
         top = max(group.rates, key=lambda proc: group.rates[proc])
@@ -991,8 +1041,14 @@ class CpuGuard:
             if self.args.dry_run:
                 slowed += 1
                 continue
+            key = proc.pid, proc.info["create_time"]
+            if key not in self.touched and is_slowed(proc.pid):
+                continue  # somebody else did that, so it is not ours to undo
             with contextlib.suppress(OSError):
                 os.setpriority(PRIO_DARWIN_PROCESS, proc.pid, PRIO_DARWIN_BG)
+                if not self.touched:
+                    self.slow_since = time.time()
+                self.touched[key] = pgid
                 slowed += 1
         if not slowed:  # protected, an AI model, or not ours to change: look again after another full wait
             group.hot_since = now
@@ -1004,10 +1060,16 @@ class CpuGuard:
 
     def restore(self, pgid: int, group: CpuGroup, why: str) -> None:
         group.slowed_at = None
-        if not self.args.dry_run:
-            # All members, because children started in the meantime have inherited the slow mode.
-            self.full_speed({pgid})
-            log(f"Back to full speed: group {pgid}, {why}")
+        if self.args.dry_run:
+            return
+        self.follow_children(list(psutil.process_iter(LISTED)))
+        mine = [key for key, owner in self.touched.items() if owner == pgid]
+        self.full_speed(mine)
+        for key in mine:
+            del self.touched[key]
+        if not self.touched:
+            self.full_speed(self.lost_children(self.slow_since))
+        log(f"Back to full speed: group {pgid}, {why}")
         self.save_state()
 
     def kill(self, pgid: int, group: CpuGroup, protected: set[int], now: float) -> None:
@@ -1028,37 +1090,79 @@ class CpuGuard:
             notify("CPU hog killed", f"{text} and slowing it down did not help.")
 
     # ── undoing ──────────────────────────────────────────────────────────────
+    # Slow mode spreads by parentage: a child inherits it, also in a process group of its own, and
+    # keeps it when the parent gets its speed back. So every process that got it from here is kept
+    # in `touched`, with the group it belongs to.
+    def follow_children(self, procs: list[psutil.Process]) -> None:
+        if not self.touched:
+            return
+        owners = {pid: pgid for (pid, _), pgid in self.touched.items()}
+        found = {}
+        for proc in sorted(procs, key=lambda one: one.info["create_time"] or 0.0):  # parents first
+            key = proc.pid, proc.info["create_time"]
+            pgid = owners.get(proc.info["ppid"] or 0)
+            if pgid is not None and key not in self.touched and is_slowed(proc.pid):
+                found[key] = owners[proc.pid] = pgid
+        alive = {(proc.pid, proc.info["create_time"]) for proc in procs}
+        gone = self.touched.keys() - alive
+        for key in gone:
+            del self.touched[key]
+        self.touched |= found
+        if found or gone:
+            self.save_state()
+
     @staticmethod
-    def full_speed(groups: set[int]) -> None:
-        for proc in psutil.process_iter():
-            with contextlib.suppress(OSError):
-                if os.getpgid(proc.pid) in groups:
-                    os.setpriority(PRIO_DARWIN_PROCESS, proc.pid, 0)
+    def full_speed(keys: Iterable[ProcKey]) -> None:
+        for pid, started in keys:
+            with contextlib.suppress(OSError, psutil.Error):
+                if psutil.Process(pid).create_time() == started:
+                    os.setpriority(PRIO_DARWIN_PROCESS, pid, 0)
+
+    @staticmethod
+    def lost_children(since: float) -> list[ProcKey]:
+        """Slow processes without a parent, started after `since`: their parent ended before it was seen."""
+        lost: dict[ProcKey, int] = {}
+        for proc in psutil.process_iter(LISTED):
+            if proc.info["ppid"] == 1 and (proc.info["create_time"] or 0.0) >= since and is_slowed(proc.pid):
+                with contextlib.suppress(psutil.Error):
+                    lost[proc.pid, proc.info["create_time"]] = proc.uids().real
+        if not lost:
+            return []
+        jobs, known = launchd_jobs(set(lost.values()))  # launchd runs some of its jobs slowly on purpose
+        return [key for key, uid in lost.items() if uid in known and key[0] not in jobs]
 
     def save_state(self) -> None:
         """Remember what is slowed, so that a crash of this tool does not leave it slow for good."""
-        slowed = [[proc.pid, proc.info["create_time"], pgid] for pgid, group in self.groups.items() if group.slowed_at is not None for proc in group.rates]
         with contextlib.suppress(OSError):
-            if slowed and not self.args.dry_run:
-                self.state_file.write_text(json.dumps(slowed), encoding="utf-8")
+            if self.touched:
+                self.state_file.write_text(json.dumps({"since": self.slow_since, "processes": list(self.touched)}), encoding="utf-8")
             else:
                 self.state_file.unlink(missing_ok=True)
 
     def restore_after_crash(self) -> None:
-        if self.args.dry_run:
+        if self.args.dry_run or not self.state_file.exists():
             return
         try:
             saved = json.loads(self.state_file.read_text(encoding="utf-8"))
-            groups = {int(pgid) for pid, started, pgid in saved if psutil.pid_exists(pid) and psutil.Process(pid).create_time() == started and os.getpgid(pid) == pgid}
-        except (OSError, ValueError, TypeError, psutil.Error):
-            return
-        self.full_speed(groups)
-        self.state_file.unlink(missing_ok=True)
+            touched = [(int(pid), float(started)) for pid, started in saved["processes"]]
+            since = float(saved["since"])
+        except (OSError, ValueError, TypeError, KeyError) as e:
+            log(f"Cannot read what was slowed down before the crash: {e}")
+        else:
+            self.full_speed(touched)
+            self.full_speed(self.lost_children(since))
+        with contextlib.suppress(OSError):
+            self.state_file.unlink(missing_ok=True)
 
     def close(self) -> None:
-        for pgid, group in self.groups.items():
-            if group.slowed_at is not None:
-                self.restore(pgid, group, "the tool is stopping")
+        if not self.touched:
+            return
+        self.follow_children(list(psutil.process_iter(LISTED)))
+        self.full_speed(self.touched)
+        self.full_speed(self.lost_children(self.slow_since))
+        self.touched.clear()
+        self.save_state()
+        log("Back to full speed: everything, the tool is stopping")
 
 
 def launchd_jobs(uids: set[int]) -> tuple[set[int], set[int]]:
@@ -1091,12 +1195,14 @@ def session_is_running(env: dict[str, str], proc: psutil.Process) -> bool | None
         folder = Path(pwd.getpwuid(proc.uids().real).pw_dir) / ".claude" / "sessions"
         entries = list(folder.glob("*.json"))
         for entry in entries:
+            if not entry.stem.isdigit() or not psutil.pid_exists(int(entry.stem)):
+                continue
             try:
                 saved = json.loads(entry.read_text(encoding="utf-8"))
-                if isinstance(saved, dict) and saved.get("sessionId") == session and psutil.pid_exists(int(entry.stem)):
-                    return True
             except (OSError, ValueError):
-                continue  # half written, or not a session
+                return True  # half written, or not readable: it may be the session that is asked for
+            if isinstance(saved, dict) and saved.get("sessionId") == session:
+                return True
         return not entries  # without a register nothing can be said, so count it as running
     try:
         # A process that took over the PID of an ended session has started after its child.
@@ -1145,7 +1251,7 @@ class StrayGuard:
     def is_in_use(self, tree: list[psutil.Process], protected: set[int]) -> bool:
         """A server, an AI model, a protected process or a live Claude session keeps the whole tree."""
         for proc in tree:
-            if proc.pid in protected or is_exempt(proc.name(), self.args) or is_claude(proc):
+            if proc.pid in protected or is_exempt(proc.name(), self.args) or is_claude(proc) or is_keeper(proc) or ignores_hangup(proc.pid):
                 return True
             if any(conn.status == psutil.CONN_LISTEN for conn in proc.net_connections(kind="inet")):
                 return True
@@ -1200,6 +1306,8 @@ class StrayGuard:
                 if key not in self.told:
                     self.told.add(key)
                     log(f"{count} zombie(s) left by PID {pid} ({parent.name()}) for {ZOMBIE_SEC // 60} minutes")
+                if self.args.iterm_only and not is_descendant_of_iterm(parent):
+                    continue
                 if count < self.args.zombies or pid in protected or is_exempt(parent.name(), self.args) or is_claude(parent) or SYSTEM_PATHS.match(parent.exe()):
                     continue
                 if key not in self.asked:
@@ -1263,7 +1371,7 @@ def monitor_loop(args: argparse.Namespace, sys_info: SystemInfo, dyn_params: Dyn
 
         listed_pids: set[int] = set()
         listed: list[psutil.Process] = []
-        for proc in psutil.process_iter(["pid", "ppid", "name", "status", "memory_info", "create_time", "cpu_times"]):
+        for proc in psutil.process_iter(LISTED):
             listed_pids.add(proc.pid)
             try:
                 # psutil 6+ keeps the cached name and start time of the old process when a PID
