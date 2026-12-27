@@ -123,6 +123,10 @@ DAEMON_PLIST_PATH = "/Library/LaunchDaemons/com.memoryleakkiller.monitor.plist"
 
 # psutil keeps one object per process and replaces its `info` on every listing. All listings must
 # therefore ask for the same fields, or one of them takes away what another one still needs.
+# Reading "ppid" makes psutil check whether a PID was reused, and leave out the old process then. To
+# ask is_running() again for each process cost a quarter of a cycle.
+# Reading "ppid" makes psutil check whether a PID was reused, and leave out the old process then. To
+# ask is_running() again for each process costs a fifth of a cycle.
 LISTED = ["pid", "ppid", "name", "status", "memory_info", "create_time", "cpu_times"]
 
 # ──────────────────────  Critical processes never to kill  ──────────────────
@@ -643,9 +647,6 @@ def pressure_relief(args: argparse.Namespace, slope_limit_bps: float) -> None:  
 
     for proc in psutil.process_iter(LISTED):
         try:
-            if not proc.is_running():  # exited, or its PID was reused (see monitor())
-                ProcessTable.pop(proc.pid, None)
-                continue
             if proc.pid in protected_pids or proc.pid in models or is_exempt(proc, args):
                 continue
             if hasattr(args, "iterm_only") and args.iterm_only and not is_descendant_of_iterm(proc):
@@ -1493,12 +1494,6 @@ def monitor_loop(args: argparse.Namespace, sys_info: SystemInfo, dyn_params: Dyn
         for proc in psutil.process_iter(LISTED):
             listed_pids.add(proc.pid)
             try:
-                # psutil 6+ keeps the cached name and start time of the old process when a PID
-                # is reused. is_running() detects that and drops the cache entry, so the new
-                # process is seen with its own data again within two cycles.
-                if not proc.is_running():
-                    ProcessTable.pop(proc.pid, None)
-                    continue
                 listed.append(proc)
                 if proc.pid in protected_pids:
                     continue

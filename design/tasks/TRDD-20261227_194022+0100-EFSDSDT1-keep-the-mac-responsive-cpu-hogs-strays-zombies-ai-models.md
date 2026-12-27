@@ -4,7 +4,7 @@ title: Keep the Mac responsive - CPU hogs, strays, zombies, AI models
 column: testing
 status: tasked
 created: 2026-12-27T19:40:22+0100
-updated: 2026-12-27T23:47:07+0100
+updated: 2026-12-28T00:08:08+0100
 current-owner: main-agent@process-killer
 created-by: main-agent@process-killer
 task-type: feature
@@ -63,6 +63,7 @@ The README describes the behaviour. Decisions behind it:
 - 2026-12-27, 23:08: that run did not kill the hog, because the guard was shown only the 16 planted programs and so took the Mac for calm. In the repeat it sees every process and is barred from touching any but the planted ones. Checked on its own with the full list: 58 to 101 normal threads wanted a core, and the guard called the Mac busy.
 - 2026-12-27, 23:09 to 23:23, real run of ae3b609 with --cpu 10 at a load of 121 to 170, the guard seeing the whole Mac: hog group slowed after 3 min 5 s, to 0 percent of a core, tried after 3 min 10 s more, killed 2 min 12 s later, 8 min 27 s after the start (limits 4 and 12 minutes). The program that had turned light got its speed back and lived. own cost with real slowing: 1.96% of a core, helpers not measured (psutil reports 0 for them on macOS), 1088 processes. Touched something else: [].
 - Limits of what the real run of 23:09 shows. The hog read 32 to 84 percent of a core during its try, so the default --cpu 90 would very probably not have killed it. Other programs were protected beforehand, so it says nothing about the choice of targets; the dry run does. My own tests ran at the same time and were part of the load. The hot-Mac rule is shown by the kill after samples of 55 to 74 percent CPU in use, not by the separate check at 23:06, where 91 to 98 percent was in use. The cost limit is not yet met: helpers were not counted. Before the merge: all 58 protection checks again on the final tests, and the real run again with helpers counted.
+- 2026-12-28, 00:00, dry run of 5f8393c after 12 minutes: 2.34 percent of a core and 0.13 for helpers, with 1153 processes at a load of 159. Limit of 2 not met, dry run stopped. It had named both planted strays and nothing else to be killed. The leak rule raised 110 warnings in 18 minutes, for claude, git, bun and others. A needless check per process was removed; the dry run, the real run and the 58 protection checks start again on the new code.
 
 ## Not verified
 Run as root, app in front and launchd jobs as root, a real AI model under load, relief of a really overloaded Mac.
