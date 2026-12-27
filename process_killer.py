@@ -673,7 +673,9 @@ def monitor(args: argparse.Namespace) -> None:
         if hasattr(args, "docker") and args.docker:
             monitor_docker_containers(args, dyn_params, sys_info)
 
+        listed_pids: set[int] = set()
         for proc in psutil.process_iter(["pid", "name", "memory_info", "create_time"]):
+            listed_pids.add(proc.pid)
             try:
                 # psutil 6+ keeps the cached name and start time of the old process when a PID
                 # is reused. is_running() detects that and drops the cache entry, so the new
@@ -740,6 +742,11 @@ def monitor(args: argparse.Namespace) -> None:
 
             except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
                 ProcessTable.pop(proc.pid, None)
+
+        # Forget processes that have exited, so a later process that gets the same PID
+        # does not inherit their memory samples.
+        for pid in ProcessTable.keys() - listed_pids:
+            del ProcessTable[pid]
 
         pressure_relief(args, dyn_params.current_slope)
         time.sleep(args.interval)
