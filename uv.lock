@@ -837,7 +837,7 @@ wheels = [
 
 [[package]]
 name = "process-killer"
-version = "1.1.1"
+version = "1.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "psutil" },

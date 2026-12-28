@@ -83,8 +83,8 @@ def one_cycle(args: argparse.Namespace, monkeypatch: pytest.MonkeyPatch) -> None
 
 
 def only(monkeypatch: pytest.MonkeyPatch, pid: int) -> None:
-    real = psutil.process_iter
-    monkeypatch.setattr(pk.psutil, "process_iter", lambda attrs=None: (p for p in real(attrs) if p.pid == pid))
+    real = pk.list_processes
+    monkeypatch.setattr(pk, "list_processes", lambda: [p for p in real() if p.pid == pid])
 
 
 # ── killing ──────────────────────────────────────────────────────────────────
@@ -132,7 +132,7 @@ def test_monitor_finds_a_leak_but_never_touches_its_own_parents(spawn: Any, monk
     monkeypatch.setattr(pk, "kill_process", lambda proc, reason, **k: killed.append((proc.pid, reason)))
     trees: list[set[int]] = [{child.pid}, set()]
     monkeypatch.setattr(pk, "own_process_tree", lambda: trees.pop(0))
-    args = parse("--grace", "0", "--conf", "1")
+    args = parse("--grace", "0", "--conf", "1", "--no-cpu-guard", "--no-stray-guard")
     one_cycle(args, monkeypatch)
     assert killed == []
     one_cycle(args, monkeypatch)
@@ -142,7 +142,8 @@ def test_monitor_finds_a_leak_but_never_touches_its_own_parents(spawn: Any, monk
 def test_pressure_relief_spares_the_tool_and_its_parents(monkeypatch: pytest.MonkeyPatch) -> None:
     killed: list[int] = []
     monkeypatch.setattr(pk, "kill_process", lambda proc, *a: killed.append(proc.pid))
-    monkeypatch.setattr(pk.psutil, "virtual_memory", lambda: SimpleNamespace(percent=95.0))
+    monkeypatch.setattr(pk.psutil, "virtual_memory", lambda: SimpleNamespace(percent=95.0, total=64 * 1024**3))
+    monkeypatch.setattr(pk, "ai_model_pids", lambda procs: set())
     pk.pressure_relief(parse(), 0.0)
     own = pk.own_process_tree()
     assert {os.getpid(), os.getppid()} <= own
@@ -153,16 +154,74 @@ def test_reused_pid_and_exited_pid_lose_their_samples(spawn: Any, monkeypatch: p
     child = spawn()
     monkeypatch.setattr(pk, "pressure_relief", lambda *a: None)
     monkeypatch.setattr(pk, "kill_process", lambda *a, **k: None)
-    args = parse("--grace", "0")
+    args = parse("--grace", "0", "--no-cpu-guard", "--no-stray-guard")
     exited = 99_999_999
     pk.ProcessTable[exited].add(1)
     one_cycle(args, monkeypatch)
     assert exited not in pk.ProcessTable and child.pid in pk.ProcessTable
-    cached: Any = next(p for p in psutil.process_iter() if p.pid == child.pid)
-    cached._ident = (child.pid, cached._ident[1] - 1000)
-    if psutil.version_info[0] >= 6:
-        one_cycle(args, monkeypatch)
-        assert child.pid not in pk.ProcessTable
+    samples = pk.ProcessTable[child.pid].rss_hist
+    assert len(samples) == 1
+    one_cycle(args, monkeypatch)
+    assert len(samples) == 2
+    rows = pk.process_table() or []
+    monkeypatch.setattr(pk, "process_table", lambda: [(pid, ppid, start - 1000 * (pid == child.pid), *rest) for pid, ppid, start, *rest in rows])
+    monkeypatch.setattr(psutil.Process, "create_time", lambda self: 1.0 if self.pid == child.pid else 2.0)
+    one_cycle(args, monkeypatch)
+    assert len(pk.ProcessTable[child.pid].rss_hist) == 1, "a new process with the same PID starts from nothing"
+
+
+@pytest.mark.parametrize("wrong", [(1, 0), (2, 1.0), (3, 3), (4, "other")])
+def test_another_layout_of_the_process_table_is_noticed(wrong: tuple[int, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    assert pk.process_table()
+    me = psutil.Process()
+    right: list[Any] = [me.pid, os.getppid(), me.create_time(), 2, me.name()[:15]]
+    right[wrong[0]] = wrong[1]
+    record = bytearray(648)
+    pk.struct.pack_into("=qi", record, 0, int(right[2]), int(right[2] % 1 * 1e6))
+    pk.struct.pack_into("=i", record, 40, right[0])
+    pk.struct.pack_into("=i", record, 560, right[1])
+    record[36] = right[3]
+    record[243 : 243 + len(right[4])] = right[4].encode()
+
+    def sysctl(mib: Any, count: int, answer: Any, size: Any, *_: Any) -> int:
+        size._obj.value = 648
+        if answer is not None:
+            answer[:648] = bytes(record)
+        return 0
+
+    monkeypatch.setattr(pk, "libc", lambda: SimpleNamespace(sysctl=sysctl))
+    assert pk.process_table() is None
+    right[wrong[0]] = [me.pid, os.getppid(), me.create_time(), 2, me.name()[:15]][wrong[0]]
+    pk.struct.pack_into("=qi", record, 0, int(right[2]), int(right[2] % 1 * 1e6))
+    pk.struct.pack_into("=i", record, 560, right[1])
+    record[36], record[243:260] = right[3], right[4].encode().ljust(17, b"\0")
+    assert pk.process_table(), "the same record with the right value"
+
+
+def test_listing_agrees_with_psutil(monkeypatch: pytest.MonkeyPatch) -> None:
+    zombie = subprocess.Popen(["/usr/bin/true"])
+    until = time.monotonic() + 30
+    while psutil.Process(zombie.pid).status() != psutil.STATUS_ZOMBIE and time.monotonic() < until:
+        time.sleep(0.05)
+    pk.KnownProcesses.clear()
+    try:
+        for _ in ("first look", "with what is known from it"):
+            mine = {proc.pid: dict(proc.info) for proc in pk.list_processes()}
+            with monkeypatch.context() as patched:
+                patched.setattr(pk, "process_table", lambda: None)  # not macOS, or another layout
+                theirs = {proc.pid: dict(proc.info) for proc in pk.list_processes()}
+            both = {pid for pid in mine.keys() & theirs.keys() if psutil.pid_exists(pid)}
+            assert len(both) > 0.9 * len(theirs)
+            same = [pid for pid in both if all(mine[pid][key] == theirs[pid][key] for key in ("ppid", "name", "create_time"))]
+            assert len(same) > 0.98 * len(both), "some change their name or parent in between"
+            assert any(len(mine[pid]["name"]) > 16 for pid in same), "macOS cuts names, psutil completes them"
+            assert sum((mine[pid]["memory_info"] is None) == (theirs[pid]["memory_info"] is None) for pid in same) > 0.98 * len(same)
+            assert mine[zombie.pid]["status"] == psutil.STATUS_ZOMBIE and mine[zombie.pid]["memory_info"] is None
+            me, other = mine[os.getpid()], theirs[os.getpid()]
+            assert me.keys() == other.keys() and abs(me["memory_info"].rss - other["memory_info"].rss) < 20 * 1024**2
+            assert abs(me["cpu_times"].user + me["cpu_times"].system - other["cpu_times"].user - other["cpu_times"].system) < 2
+    finally:
+        zombie.wait()
 
 
 def test_whitelist_uses_the_real_process_names() -> None:
@@ -275,6 +334,7 @@ def test_real_leak_is_found_and_killed(spawn: Any, notes: list[str], monkeypatch
     child = spawn("import time\nprint('ready', flush=True)\nd = []\nwhile True:\n    d.append(b'x' * 10 * 1024 * 1024)\n    time.sleep(0.25)")
     only(monkeypatch, child.pid)
     monkeypatch.setattr(pk, "pressure_relief", lambda *a: None)
+    monkeypatch.setattr(pk, "is_critical_threat", lambda *a: False)  # on a Mac with little RAM it would be one
     end, sleep = time.time() + 30, time.sleep
 
     def tick(_seconds: float) -> None:
