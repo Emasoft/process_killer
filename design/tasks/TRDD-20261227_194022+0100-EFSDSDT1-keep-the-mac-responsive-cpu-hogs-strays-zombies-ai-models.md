@@ -4,7 +4,7 @@ title: Keep the Mac responsive - CPU hogs, strays, zombies, AI models
 column: testing
 status: tasked
 created: 2026-12-27T19:40:22+0100
-updated: 2026-12-28T00:58:43+0100
+updated: 2026-12-28T01:58:22+0100
 current-owner: main-agent@process-killer
 created-by: main-agent@process-killer
 task-type: feature
@@ -67,6 +67,7 @@ The README describes the behaviour. Decisions behind it:
 - 2026-12-28, 00:30, correction: the stopped dry run had a later sample of 2.82 percent and 0.10 for helpers, 2.92 in total; my own profiling ran beside it. 1f0825d and 5f8393c cost the same side by side (2.68 and 2.65), so the rise came from the state of the Mac, not from the code. psutil's listing took 103 of about 200 ms per cycle; own listing with one sysctl: 4.5 ms, same data for 1100 processes. A cycle now takes 73 ms. The queue stops when the dry run costs more than 2 percent.
 - 2026-12-28, 00:45: the 4.5 ms were from the prototype; the shipped listing takes 6 ms, psutil 103. Side by side a cycle takes 60 ms, against 106 in 5f781cd. Why the cost rose inside the stopped dry run (about 3.3 percent in its second interval) is not proven. The queue therefore checks the cost of each interval, not only the average.
 - 2026-12-28, 00:58, dry run of 0d5865d: the limit 'both planted strays named, nothing planted to be kept' is only half met here. Something else on this Mac ended five of the planted programs that carry a CLAUDE_PID (leftover and server twice, the live one once) before the tool judged them; rest-in-pid is suspected, not proven, and does not explain the live one. In its place counts a separate test of the same code with 700 simulated seconds: only the leftover was named, server and live program were kept.
+- 2026-12-28, 01:52, results for 0d5865d. Cost of the dry run per interval, helpers included: 1.00, 1.20, 1.34, 1.26, 1.75 percent, the last at a load of 800: met. Real run: hog slowed after 2 min 15 s and killed after 7 min 22 s with --cpu 10, the light program lived, nothing else was touched. Its helper figure of 2.53 percent is not valid, because it contains the CPU time of the planted programs, which are children of the test. Limit 'no wrong target': NOT met. The dry run named a live AgentLensPro server as claude-leftover 2.5 minutes after its start. It would also have killed, with reason=cpu, the fastedit test suite of another session twice and a trufflehog scan of another session three times; those follow from the order to kill hogs, and the owner has to decide on them.
 
 ## Not verified
 Run as root, app in front and launchd jobs as root, a real AI model under load, relief of a really overloaded Mac.

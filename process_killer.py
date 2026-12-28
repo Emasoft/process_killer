@@ -711,8 +711,7 @@ BACKGROUND_PRIORITY = 4  # what macOS gives a program in background mode
 CALM_SEC = 60  # full speed comes back after this long below it
 LONE_FACTOR = 5  # a hog on a Mac that is not busy may run this many times longer
 STRAY_CHECK_SEC = 30
-CLAUDE_STRAY_SEC = 120  # started by a Claude session that has ended
-NODE_STRAY_SEC = 600  # Node, or a tool of a Node project, whose parent is gone
+STRAY_SEC = 600  # so long, because a server that is still starting on a busy Mac listens on no port yet
 ZOMBIE_SEC = 600
 RAM_CRITICAL_PCT = 97  # from here on, pressure relief no longer spares AI models
 BIG_PROCESS = 300 * 1024**2
@@ -1411,8 +1410,8 @@ class StrayGuard:
             self.check_strays(procs, protected, now)
 
     # ── strays ───────────────────────────────────────────────────────────────
-    def patience(self, proc: psutil.Process) -> tuple[str, int] | None:
-        """Why a process without a parent is a stray, and how long to wait. None when it is not one."""
+    def stray_reason(self, proc: psutil.Process) -> str | None:
+        """Why a process without a parent is a stray. None when it is not one."""
         argv = proc.cmdline()
         program = argv[0] if argv else ""
         path = proc.exe()
@@ -1424,9 +1423,8 @@ class StrayGuard:
         if is_running:
             return None
         if is_running is False:
-            return "claude-leftover", CLAUDE_STRAY_SEC
-        is_node = is_node_family(program)
-        return ("node-stray", NODE_STRAY_SEC) if is_node else None
+            return "claude-leftover"
+        return "node-stray" if is_node_family(program) else None
 
     def is_in_use(self, tree: list[psutil.Process], protected: set[int]) -> bool:
         """A server, an AI model, a protected process or a live Claude session keeps the whole tree."""
@@ -1452,13 +1450,12 @@ class StrayGuard:
             if uid not in known or proc.pid in jobs:
                 continue
             try:
-                why = self.patience(proc)
-                if why is None:
+                reason = self.stray_reason(proc)
+                if reason is None:
                     continue
-                reason, patience = why
                 key = key_of(proc)
                 seen[key] = self.first_seen.get(key, now)
-                if now - seen[key] < patience:
+                if now - seen[key] < STRAY_SEC:
                     continue
                 tree = with_descendants(proc)
                 if self.is_in_use(tree, protected):

@@ -770,13 +770,28 @@ def test_node_stray_is_killed_with_its_children_after_ten_minutes(orphan: Any) -
     assert "reason=node-stray" in log_text()
 
 
-def test_leftover_of_an_ended_claude_session_is_killed_after_two_minutes(orphan: Any) -> None:
+@pytest.mark.parametrize("env", [{}, {"CLAUDE_PID": "ended"}])
+def test_server_that_needs_minutes_to_start_is_kept(env: dict[str, str], orphan: Any, tmp_path: Path) -> None:
+    go = tmp_path / "go"
+    server = orphan(f'{READY}import os, socket, time\nwhile not os.path.exists({str(go)!r}): time.sleep(0.05)\ns = socket.create_server(("127.0.0.1", 0))\nopen({str(go) + "2"!r}, "w")\ntime.sleep(60)', as_node=True, **{key: dead_pid() for key in env})
+    guard = pk.StrayGuard(options())
+    check(guard, 0, server)
+    check(guard, 500, server)
+    go.touch()
+    until = time.monotonic() + 30
+    while not (tmp_path / "go2").exists() and time.monotonic() < until:
+        time.sleep(0.05)
+    check(guard, 630, server)
+    assert is_alive(server) and "Killed" not in log_text()
+
+
+def test_leftover_of_an_ended_claude_session_is_killed_after_ten_minutes(orphan: Any) -> None:
     ended, running = orphan(CLAUDE_PID=dead_pid()), orphan(CLAUDE_PID=str(os.getpid()))
     guard = pk.StrayGuard(options())
     check(guard, 0, ended, running)
-    check(guard, 90, ended, running)
+    check(guard, 595, ended, running)
     assert is_alive(ended)
-    check(guard, 125, ended, running)
+    check(guard, 630, ended, running)
     assert not is_alive(ended) and is_alive(running)
     assert "reason=claude-leftover" in log_text()
 

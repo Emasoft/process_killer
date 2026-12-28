@@ -269,7 +269,7 @@ These protections are about the CPU. For a memory leak, or when the RAM is full,
 ### Stray Processes and Zombies
 
 - **Node strays**: Node, Bun, Deno or a tool below `node_modules` whose parent has been gone for 10 minutes.
-- **Claude leftovers**: processes started by a Claude Code session that has ended, after 2 minutes.
+- **Claude leftovers**: processes started by a Claude Code session that has ended, after 10 minutes. A server that needs longer than that to open its port is taken for one: protect it with `--exempt`.
 - **Zombies**: a zombie holds no memory and cannot be killed. A parent that has kept `--zombies` or more of them for 10 minutes is asked to collect them, and killed a minute later if it does not.
 
 Never taken for strays: jobs of launchd, servers that listen on a port or a socket, processes in a terminal or started with `nohup`, tmux, PM2, AI models, and anything around a running Claude session. Node hides that it was started with `nohup`, so use `--exempt` for a Node job that has to outlive its terminal.
