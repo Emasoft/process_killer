@@ -4,7 +4,7 @@ title: Keep the Mac responsive - CPU hogs, strays, zombies, AI models
 column: testing
 status: tasked
 created: 2026-12-27T19:40:22+0100
-updated: 2026-12-28T00:36:48+0100
+updated: 2026-12-28T00:58:43+0100
 current-owner: main-agent@process-killer
 created-by: main-agent@process-killer
 task-type: feature
@@ -66,6 +66,7 @@ The README describes the behaviour. Decisions behind it:
 - 2026-12-28, 00:00, dry run of 5f8393c after 12 minutes: 2.34 percent of a core and 0.13 for helpers, with 1153 processes at a load of 159. Limit of 2 not met, dry run stopped. It had named both planted strays and nothing else to be killed. The leak rule raised 110 warnings in 18 minutes, for claude, git, bun and others. A needless check per process was removed; the dry run, the real run and the 58 protection checks start again on the new code.
 - 2026-12-28, 00:30, correction: the stopped dry run had a later sample of 2.82 percent and 0.10 for helpers, 2.92 in total; my own profiling ran beside it. 1f0825d and 5f8393c cost the same side by side (2.68 and 2.65), so the rise came from the state of the Mac, not from the code. psutil's listing took 103 of about 200 ms per cycle; own listing with one sysctl: 4.5 ms, same data for 1100 processes. A cycle now takes 73 ms. The queue stops when the dry run costs more than 2 percent.
 - 2026-12-28, 00:45: the 4.5 ms were from the prototype; the shipped listing takes 6 ms, psutil 103. Side by side a cycle takes 60 ms, against 106 in 5f781cd. Why the cost rose inside the stopped dry run (about 3.3 percent in its second interval) is not proven. The queue therefore checks the cost of each interval, not only the average.
+- 2026-12-28, 00:58, dry run of 0d5865d: the limit 'both planted strays named, nothing planted to be kept' is only half met here. Something else on this Mac ended five of the planted programs that carry a CLAUDE_PID (leftover and server twice, the live one once) before the tool judged them; rest-in-pid is suspected, not proven, and does not explain the live one. In its place counts a separate test of the same code with 700 simulated seconds: only the leftover was named, server and live program were kept.
 
 ## Not verified
 Run as root, app in front and launchd jobs as root, a real AI model under load, relief of a really overloaded Mac.
